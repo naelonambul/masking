@@ -67,3 +67,4 @@ junit.xml
 .test-results/
 test-results/
 .evidence/
+target/

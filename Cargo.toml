@@ -1,0 +1,23 @@
+[package]
+name = "masking"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aho-corasick = "1"
+axum = { version = "0.8", features = ["multipart"] }
+encoding_rs = "0.8"
+percent-encoding = "2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["multipart"] }

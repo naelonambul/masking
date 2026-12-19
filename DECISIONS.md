@@ -11,3 +11,15 @@ Retire `changes/` packets, the local digest-bound approval machinery in `repo.py
 Treat an explicit, scoped implementation request as agreement for that scope while preserving owner escalation for product ambiguity, changed decisions, irreversible uncertainty, independent review and merge authorization. This reduces repeated confirmation friction without restoring local approval machinery.
 
 Strengthen index-mode, tracked-link and copy-managed inventory checks under text-policy schema 3, and close the comment-ratchet gap for renames into scope. Preserve the 65536-byte prose ceiling, five canonical skills, existing comment restrictions and fail-closed CI. Rationale: reproducible upgrades and stronger behavioral guardrails without adding adopter workflow artifacts. [PR #69](https://github.com/naelonambul/sdlc-project-template-agent/pull/69)
+
+## 2026-12-20 — Personal Rust masking server using OpenAI-compatible local LLM
+
+Build `masking` as a personal, self-hosted Rust HTTP server that masks Korean-context personal information in text-based documents via an OpenAI-compatible local LLM API and returns downloadable masked files for manual upload to frontier LLMs. One-way masking only (no unmasking or persistent PII mapping store). Rationale: Rust provides memory safety and headroom as document workloads grow heavier; OpenAI-compatible local APIs support Ollama, LM Studio, vLLM, and llama-server without vendor lock-in; omitting unmasking eliminates persistent PII mapping risk. (Owner decision in initial project kickoff; no issue/PR link yet.)
+
+## 2026-12-20 — v1 masking pipeline, encoding, async jobs, and access controls
+
+Adopt four v1 design decisions: (1) hybrid detection combining local LLM JSON span extraction with deterministic Korean structured PII regex/checksum detectors and deterministic placeholder replacement to preserve document logic/formatting; (2) automatic UTF-8 and CP949/EUC-KR decoding for Korean legacy text documents; (3) async job IDs with per-chunk progress tracking and ephemeral TTL-bound masked downloads; (4) `127.0.0.1:8080` default bind with configurable bind address and optional `MASKING_ACCESS_TOKEN` protection on `/api/*`. Rationale: prevents local LLM rewrite corruption and structured-PII misses, handles real-world Korean encodings and slow local inference cleanly, and supports optional LAN/Tailscale access safely. (Owner decision in initial project kickoff; no issue/PR link yet.)
+
+## 2026-12-20 — Modular economic-zone structured PII detectors
+
+Refactor deterministic structured PII detection into an economic-zone modular architecture (`global` always active + selectable regional modules `KR`, `US`, `JP`, `CN`, `EU`, `UK`, `SEA`, `GCC`, `IN`, `CA`, `AU`, and `LATAM`, configured via `MASKING_REGIONS` default and optional per-upload override). Rationale: groups real-world cross-border document formats by major global economic zone while keeping each region's official checksum/format rules isolated to avoid cross-region false positives and simplify future expansion. (Owner decision in conversation; no issue/PR link yet.)
