@@ -17,6 +17,10 @@ pub(crate) fn classify(bytes: &[u8], name: &str) -> Result<Input, FormatError> {
         "docx" => Some(F::Docx),
         "hwpx" => Some(F::Hwpx),
         "odt" => Some(F::Odt),
+        "xlsx" => Some(F::Xlsx),
+        "ods" => Some(F::Ods),
+        "pptx" => Some(F::Pptx),
+        "odp" => Some(F::Odp),
         _ => None,
     };
     if matches!(

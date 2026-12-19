@@ -574,7 +574,8 @@ async fn health_advertises_formats_and_encodings() {
     assert_eq!(
         health["supported_formats"],
         json!([
-            "txt", "md", "csv", "tsv", "json", "xml", "yaml", "docx", "hwpx", "odt"
+            "txt", "md", "csv", "tsv", "json", "xml", "yaml", "docx", "hwpx", "odt", "xlsx", "ods",
+            "pptx", "odp"
         ])
     );
     assert_eq!(
@@ -930,4 +931,107 @@ async fn packages_wait_for_worker_and_structured_batches_share_ids() {
         ])
     );
     assert_eq!(app.poll(&next).await["stage"], "failed");
+}
+
+#[tokio::test]
+async fn spreadsheets_and_slides_mask_across_sections_and_regions() {
+    let app = TestApp::start("formats", false).await;
+    let first = "123-45-6789";
+    let second = "123-45-6789 DE89370400440532013000";
+    let sheet = |s| {
+        format!(
+            "<worksheet><sheetData><row><c t='inlineStr'><is><t>{s}</t></is></c></row></sheetData></worksheet>"
+        )
+    };
+    let slide = |s| {
+        format!(
+            "<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{s}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+        )
+    };
+    let odf = |body, open, close| {
+        format!(
+            "<office:document-content><office:body><office:{body}>{open}<text:p>{first}</text:p>{close}{open}<text:p>{second}</text:p>{close}</office:{body}></office:body></office:document-content>"
+        )
+    };
+    for (ext, label, bytes) in [
+        (
+            "xlsx",
+            "Sheet",
+            package(&[
+                ("[Content_Types].xml", "<Types/>"),
+                (
+                    "xl/workbook.xml",
+                    "<workbook><sheets><sheet name='CANARY' r:id='a'/><sheet r:id='b'/></sheets></workbook>",
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    "<Relationships><Relationship Id='a' Target='/xl/worksheets/sheet1.xml'/><Relationship Id='b' Target='worksheets/sheet2.xml'/></Relationships>",
+                ),
+                ("xl/worksheets/sheet1.xml", &sheet(first)),
+                ("xl/worksheets/sheet2.xml", &sheet(second)),
+            ]),
+        ),
+        (
+            "ods",
+            "Sheet",
+            package(&[
+                ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
+                (
+                    "content.xml",
+                    &odf(
+                        "spreadsheet",
+                        "<table:table table:name='CANARY'><table:table-row><table:table-cell>",
+                        "</table:table-cell></table:table-row></table:table>",
+                    ),
+                ),
+            ]),
+        ),
+        (
+            "pptx",
+            "Slide",
+            package(&[
+                ("[Content_Types].xml", "<Types/>"),
+                (
+                    "ppt/presentation.xml",
+                    "<p:presentation><p:sldIdLst><p:sldId id='256' r:id='a'/><p:sldId id='257' r:id='b'/></p:sldIdLst></p:presentation>",
+                ),
+                (
+                    "ppt/_rels/presentation.xml.rels",
+                    "<Relationships><Relationship Id='a' Target='slides/slide1.xml'/><Relationship Id='b' Target='slides/slide2.xml'/></Relationships>",
+                ),
+                ("ppt/slides/slide1.xml", &slide(first)),
+                ("ppt/slides/slide2.xml", &slide(second)),
+            ]),
+        ),
+        (
+            "odp",
+            "Slide",
+            package(&[
+                (
+                    "mimetype",
+                    "application/vnd.oasis.opendocument.presentation",
+                ),
+                (
+                    "content.xml",
+                    &odf(
+                        "presentation",
+                        "<draw:page draw:name='CANARY'><draw:frame><draw:text-box>",
+                        "</draw:text-box></draw:frame></draw:page>",
+                    ),
+                ),
+            ]),
+        ),
+    ] {
+        let form = document(ext, bytes).text("regions", "US,EU");
+        let (_, text) = app.masked_document(form, ext, "md").await;
+        let (one, two) = text.split_once(&format!("# {label} 2")).unwrap();
+        assert!(
+            one.starts_with(&format!("# {label} 1")) && one.contains("[SSN_1]"),
+            "{ext}"
+        );
+        assert!(two.contains("[SSN_1] [IBAN_1]"), "{ext}");
+        for private in [first, "DE89370400440532013000", "CANARY"] {
+            assert!(!text.contains(private), "{ext}");
+        }
+    }
 }

@@ -1,10 +1,13 @@
 pub(crate) mod detect;
+mod grid;
 mod hwpx;
 mod limits;
 mod odf;
+mod office;
 mod ooxml;
 mod package;
 pub(crate) mod plain;
+mod slides;
 pub(crate) mod structured;
 mod xml;
 
@@ -26,6 +29,10 @@ pub enum DocumentFormat {
     Docx,
     Hwpx,
     Odt,
+    Xlsx,
+    Ods,
+    Pptx,
+    Odp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -46,7 +53,14 @@ impl DocumentFormat {
     pub fn output(self) -> OutputFormat {
         match self {
             Self::PlainText => OutputFormat::PlainText,
-            Self::Markdown | Self::Docx | Self::Hwpx | Self::Odt => OutputFormat::Markdown,
+            Self::Markdown
+            | Self::Docx
+            | Self::Hwpx
+            | Self::Odt
+            | Self::Xlsx
+            | Self::Ods
+            | Self::Pptx
+            | Self::Odp => OutputFormat::Markdown,
             Self::Csv => OutputFormat::Csv,
             Self::Tsv => OutputFormat::Tsv,
             Self::Json => OutputFormat::Json,

@@ -383,9 +383,9 @@
 
     <section class="card">
       <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Choose document">
-        <input type="file" id="file-input" accept=".txt,.md,.csv,.tsv,.json,.yaml,.yml,.xml,.log,.docx,.hwpx,.odt,.ini,.toml,.sql,.py,.rs,.js,.ts,.go,.java,.c,.cpp,.h,.conf,text/*,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.oasis.opendocument.text">
+        <input type="file" id="file-input" accept=".txt,.md,.csv,.tsv,.json,.yaml,.yml,.xml,.log,.docx,.hwpx,.odt,.xlsx,.ods,.pptx,.odp,.ini,.toml,.sql,.py,.rs,.js,.ts,.go,.java,.c,.cpp,.h,.conf,text/*,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.oasis.opendocument.text,application/vnd.oasis.opendocument.spreadsheet,application/vnd.oasis.opendocument.presentation">
         <p class="drop-title" data-i18n="dropTitle">Drop a document here, or click to select</p>
-        <p class="drop-hint" data-i18n="dropHint">Supports text/data (.txt, .md, .csv, .json, .xml) and word-processing documents (.docx, .hwpx, .odt → .md)</p>
+        <p class="drop-hint" data-i18n="dropHint">Supports text/data (.txt, .md, .csv, .json, .xml) and Office/public documents (.docx, .hwpx, .odt, .xlsx, .ods, .pptx, .odp → .md)</p>
       </div>
       <div class="selected-file" id="selected-file">
         <span id="selected-name"></span>
@@ -458,7 +458,7 @@
         accessTokenLabel: "Access Token",
         accessTokenPlaceholder: "Enter server access token",
         dropTitle: "Drop a document here, or click to select",
-        dropHint: "Supports text/data (.txt, .md, .csv, .json, .xml) and word-processing documents (.docx, .hwpx, .odt → .md)",
+        dropHint: "Supports text/data (.txt, .md, .csv, .json, .xml) and Office/public documents (.docx, .hwpx, .odt, .xlsx, .ods, .pptx, .odp → .md)",
         encodingSelectLabel: "Text Encoding",
         encodingAuto: "Auto (UTF-8 / Regional)",
         regionModulesLabel: "Economic-Zone Rules",
@@ -550,7 +550,7 @@
         accessTokenLabel: "액세스 토큰",
         accessTokenPlaceholder: "서버 액세스 토큰 입력",
         dropTitle: "문서를 여기에 끌어다 놓거나 클릭해 선택하세요",
-        dropHint: "텍스트/데이터(.txt, .md, .csv, .json, .xml) 및 문서 컨테이너(.docx, .hwpx, .odt → .md) 지원",
+        dropHint: "텍스트/데이터(.txt, .md, .csv, .json, .xml) 및 오피스·공공 문서(.docx, .hwpx, .odt, .xlsx, .ods, .pptx, .odp → .md) 지원",
         encodingSelectLabel: "텍스트 인코딩",
         encodingAuto: "자동 감지 (UTF-8 / 경제권 레거시)",
         regionModulesLabel: "경제권별 정형 규칙",

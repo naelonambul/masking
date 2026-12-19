@@ -166,3 +166,23 @@ pub(super) fn validate_namespaces(input: &str) -> Result<(), FormatError> {
         }
     }
 }
+
+// Match exact ancestry so text from extensions and ignored subtrees stays out.
+pub(super) fn paths(
+    input: &str,
+    mut visit: impl FnMut(&str, Node<'_>) -> Result<(), FormatError>,
+) -> Result<(), FormatError> {
+    let mut path = String::new();
+    parse(input, |node| {
+        if let Node::Start(name, _) = node {
+            path.push('/');
+            path.push_str(name);
+        }
+        let end = matches!(node, Node::End(_));
+        visit(&path, node)?;
+        if end {
+            path.truncate(path.rfind('/').ok_or(UnsafeXml)?);
+        }
+        Ok(())
+    })
+}

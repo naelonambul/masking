@@ -10,10 +10,10 @@ Record agreed observable requirements directly. Connect acceptance criteria to u
 
 ### Functional
 
-1. **문서 업로드 및 다운로드 (Phase 2A + 2B 확장)**
-   - 사용자는 웹 UI 또는 HTTP API를 통해 텍스트·구조화 문서(`.txt`, `.md`, `.csv`, `.tsv`, `.json`, `.yaml`, `.xml`, `.log`)뿐만 아니라 개방형 워드프로세서 문서(`.docx`, 한국 공공 `.hwpx`, EU/영국 공공 `.odt`)를 업로드할 수 있다.
+1. **문서 업로드 및 다운로드 (Phase 2A + 2B + 2C 확장)**
+   - 사용자는 웹 UI 또는 HTTP API를 통해 텍스트·구조화 문서(`.txt`, `.md`, `.csv`, `.tsv`, `.json`, `.yaml`, `.xml`, `.log`)뿐만 아니라 개방형 워드프로세서(`.docx`, 한국 공공 `.hwpx`, EU/영국 공공 `.odt`), 스프레드시트(`.xlsx`, `.ods`), 프레젠테이션(`.pptx`, `.odp`) 문서를 업로드할 수 있다.
    - 텍스트 문서는 `UTF-8`(BOM 포함) 외에 경제권별 레거시 인코딩(`CP949/EUC-KR`, `Shift_JIS`, `GB18030`, `Windows-1252`, `Windows-1256`)을 자동 감지 또는 명시적 `encoding` 옵션으로 디코딩한다.
-   - 컨테이너 문서(`.docx`, `.hwpx`, `.odt`)는 숨은 메타데이터·주석·삭제된 수정 이력을 제외하고 허용된 가시 콘텐츠만 추출해 정규화된 UTF-8 Markdown(`.md`)으로 출력한다.
+   - 컨테이너 문서(`.docx`, `.hwpx`, `.odt`, `.xlsx`, `.ods`, `.pptx`, `.odp`)는 숨은 메타데이터·주석·삭제된 수정 이력·숨겨진 시트/슬라이드·발표자 노트·수식을 제외하고 허용된 가시 콘텐츠만 추출해 정규화된 UTF-8 Markdown(`.md`)으로 출력한다.
    - 구조화 텍스트(`.json`, `.xml`, `.csv`/`.tsv`)는 마스킹 후에도 유효한 구문(예: JSON 숫자형 식별자 따옴표 치환, XML 이스케이프, CSV 인용/줄바꿈)을 보존한다.
    - 마스킹 처리가 완료되면 원본 파일명의 PII 유출 및 실행 가능 확장자를 방지하기 위해 익명화된 안전한 파일명(`masked-<짧은ID>.<안전한확장자>`)으로 다운로드한다.
 2. **로컬 LLM + 정형 정규식 하이브리드 마스킹**
@@ -51,7 +51,7 @@ Record agreed observable requirements directly. Connect acceptance criteria to u
 
 - **단일 Rust 서버 (`axum` + `tokio`)**:
   - **Web UI**: 바이너리에 내장된 경량 정적 HTML/CSS/JS(별도 프론트엔드 빌드 없이 단일 바이너리 배포).
-  - **Format Adapter Layer (`src/format/`)**: 매직 바이트·패키지 구조 기반 포맷 판별, 공유 리소스 예산(`ExtractBudget`: ZIP 엔트리·압축 해제 바이트·XML 깊이 제한) 적용, 다국어 텍스트 디코딩, CSV/JSON/XML 구문 안전 마스킹, 순수 Rust(`zip` + `quick-xml`) 기반 `.docx`/`.hwpx`/`.odt` → `.md` 추출. 구 OLE2 바이너리(`.hwp`, `.doc`, `.xls`), 암호화 문서, 미지원 바이너리는 fail-closed 거부.
+  - **Format Adapter Layer (`src/format/`)**: 매직 바이트·패키지 구조 기반 포맷 판별, 공유 리소스 예산(`ExtractBudget`: ZIP 엔트리·압축 해제 바이트·XML 깊이·스프레드시트 셀 수 제한) 적용, 다국어 텍스트 디코딩, CSV/JSON/XML 구문 안전 마스킹, 순수 Rust(`zip` + `quick-xml`) 기반 `.docx`/`.hwpx`/`.odt`/`.xlsx`/`.ods`/`.pptx`/`.odp` → `.md` 추출. 구 OLE2 바이너리(`.hwp`, `.doc`, `.xls`), 암호화 문서, 미지원 바이너리는 fail-closed 거부.
   - **Hybrid Masking Engine (스팬 추출 + 결정적 치환)**:
     - 로컬 LLM에게 문서 전체를 재작성시키지 않고 민감정보 스팬(원문 문자열 + 유형)을 구조화된 JSON으로 추출하도록 지시한다.
     - 공통(`GLOBAL`) 및 경제권별 모듈(`KR`, `US`, `JP`, `CN`, `EU`, `UK`, `SEA`, `GCC`, `IN`, `CA`, `AU`, `LATAM`)의 정형 PII 정규식/체크섬 보조 탐지기 결과를 병합(중복·겹침 해소: 긴 스팬 우선, 정규식 고신뢰 매치 보존)한 뒤, 문서 단위 엔티티 레지스트리를 통해 원문에서 결정적으로 플레이스홀더(`[PERSON_1]`, `[RRN_1]`, `[SSN_1]`, `[IBAN_1]` 등)로 치환한다.

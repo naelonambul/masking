@@ -51,6 +51,7 @@ pub(super) fn extract(bytes: &[u8]) -> Result<(DocumentFormat, String), FormatEr
         return Err(IncompleteExtraction);
     }
 
+    let mut parts = std::collections::HashMap::new();
     let mut word = None;
     let mut types = false;
     let mut hpf = None;
@@ -107,14 +108,14 @@ pub(super) fn extract(bytes: &[u8]) -> Result<(DocumentFormat, String), FormatEr
         if data.len() as u64 != file.size() {
             return Err(IncompleteExtraction);
         }
-        let text = || String::from_utf8(data).map_err(|_| FormatError::InvalidEncoding);
+        let text = |data| String::from_utf8(data).map_err(|_| FormatError::InvalidEncoding);
         match file.name() {
-            "word/document.xml" => word = Some(text()?),
+            "word/document.xml" => word = Some(text(data)?),
             "[Content_Types].xml" => types = true,
-            "Contents/content.hpf" => hpf = Some(text()?),
-            "content.xml" => content = Some(text()?),
-            "mimetype" => mime = text()?,
-            "META-INF/manifest.xml" => xml::parse(&text()?, |node| {
+            "Contents/content.hpf" => hpf = Some(text(data)?),
+            "content.xml" => content = Some(text(data)?),
+            "mimetype" => mime = text(data)?,
+            "META-INF/manifest.xml" => xml::parse(&text(data)?, |node| {
                 if matches!(
                     node,
                     xml::Node::Start("encryption-data" | "encryptionData", _)
@@ -123,42 +124,78 @@ pub(super) fn extract(bytes: &[u8]) -> Result<(DocumentFormat, String), FormatEr
                 }
                 Ok(())
             })?,
+            path @ ("xl/workbook.xml"
+            | "xl/_rels/workbook.xml.rels"
+            | "xl/sharedStrings.xml"
+            | "ppt/presentation.xml"
+            | "ppt/_rels/presentation.xml.rels"
+            | "styles.xml") => {
+                parts.insert(path.to_owned(), data);
+            }
+            path if (path.starts_with("xl/worksheets/") || path.starts_with("ppt/slides/"))
+                && path.ends_with(".xml") =>
+            {
+                parts.insert(path.to_owned(), data);
+            }
             path => {
                 if let Some(number) = hwpx::section(path) {
-                    sections.push((number, text()?));
+                    sections.push((number, text(data)?));
                 }
             }
         }
     }
 
-    let docx = types && word.is_some();
-    let hwpx = hpf.is_some() || (!sections.is_empty() && mime.trim() == "application/hwp+zip");
-    let odt = mime.trim() == "application/vnd.oasis.opendocument.text" && content.is_some();
+    use DocumentFormat::{Docx, Hwpx, Odp, Ods, Odt, Pptx, Xlsx};
+    let mut candidates = [
+        (types && word.is_some(), Docx),
+        (types && parts.contains_key("xl/workbook.xml"), Xlsx),
+        (types && parts.contains_key("ppt/presentation.xml"), Pptx),
+        (
+            hpf.is_some() || (!sections.is_empty() && mime.trim() == "application/hwp+zip"),
+            Hwpx,
+        ),
+        (
+            content.is_some() && mime.trim() == "application/vnd.oasis.opendocument.text",
+            Odt,
+        ),
+        (
+            content.is_some() && mime == "application/vnd.oasis.opendocument.spreadsheet",
+            Ods,
+        ),
+        (
+            content.is_some() && mime == "application/vnd.oasis.opendocument.presentation",
+            Odp,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(matches, format)| matches.then_some(format));
+    let format = candidates.next().ok_or(FormatError::UnsupportedFormat)?;
+    if candidates.next().is_some() {
+        return Err(FormatError::FormatMismatch);
+    }
     let mut output = Markdown::new(budget.max_extracted_utf8_bytes);
-    let format = match (docx, hwpx, odt) {
-        (true, false, false) => {
-            output.parse(
-                &word.ok_or(IncompleteExtraction)?,
-                &["document", "body"],
-                ooxml::element,
-            )?;
-            DocumentFormat::Docx
-        }
-        (false, true, false) => {
-            hwpx::render(sections, hpf.as_deref(), &mut output)?;
-            DocumentFormat::Hwpx
-        }
-        (false, false, true) => {
-            output.parse(
-                &content.ok_or(IncompleteExtraction)?,
-                &["document-content", "body", "text"],
-                odf::element,
-            )?;
-            DocumentFormat::Odt
-        }
-        (false, false, false) => return Err(FormatError::UnsupportedFormat),
-        _ => return Err(FormatError::FormatMismatch),
-    };
+    match format {
+        Docx => output.parse(
+            &word.ok_or(IncompleteExtraction)?,
+            &["document", "body"],
+            ooxml::element,
+        )?,
+        Hwpx => hwpx::render(sections, hpf.as_deref(), &mut output)?,
+        Odt => output.parse(
+            &content.ok_or(IncompleteExtraction)?,
+            &["document-content", "body", "text"],
+            odf::element,
+        )?,
+        Xlsx | Pptx => super::office::render(format, &parts, &mut output, &mut budget)?,
+        Ods | Odp => super::odf::render(
+            format,
+            &content.ok_or(IncompleteExtraction)?,
+            parts.get("styles.xml").map(Vec::as_slice),
+            &mut output,
+            &mut budget,
+        )?,
+        _ => unreachable!(),
+    }
     if !output.visible {
         return Err(IncompleteExtraction);
     }
@@ -194,11 +231,11 @@ pub(super) enum Element {
 pub(super) struct Markdown {
     text: String,
     limit: usize,
-    visible: bool,
+    pub(super) visible: bool,
 }
 
 impl Markdown {
-    fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize) -> Self {
         Self {
             text: String::new(),
             limit,
@@ -206,7 +243,20 @@ impl Markdown {
         }
     }
 
-    fn push(&mut self, s: &str) -> Result<(), FormatError> {
+    pub(super) fn heading(&mut self, label: &str, index: usize) -> Result<(), FormatError> {
+        self.push(&format!("# {label} {index}\n\n"))
+    }
+
+    pub(super) fn paragraph(&mut self, text: &str) -> Result<(), FormatError> {
+        if !text.trim().is_empty() {
+            self.visible = true;
+            self.push(text.trim())?;
+            self.push("\n\n")?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn push(&mut self, s: &str) -> Result<(), FormatError> {
         if s.len() > self.limit - self.text.len() {
             return Err(ArchiveLimitExceeded);
         }
@@ -525,5 +575,171 @@ mod tests {
         let central = bytes.windows(4).rposition(|s| s == b"PK\x01\x02").unwrap();
         bytes[central + 24..central + 28].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(extract(&bytes), Err(ArchiveLimitExceeded));
+    }
+    fn workbook(row: &str) -> Vec<u8> {
+        fixture(&[
+            ("[Content_Types].xml","<Types/>"),
+            ("xl/workbook.xml","<workbook><sheets><sheet name='PRIVATE' r:id='b'/><sheet state='hidden' r:id='c'/><sheet state='veryHidden' r:id='d'/><sheet r:id='a'/></sheets></workbook>"),
+            ("xl/_rels/workbook.xml.rels","<Relationships>
+                <Relationship Id='a' Target='worksheets/a.xml'/>
+                <Relationship Id='b' Type='urn:test/worksheet' Target='worksheets/b.xml'/>
+                <Relationship Id='c' Target='worksheets/c.xml'/>
+                <Relationship Id='d' Target='worksheets/d.xml'/>
+                <Relationship Id='e' TargetMode='External' Target='https://example.invalid/'/>
+            </Relationships>"),
+            ("xl/sharedStrings.xml","<sst><si><r><t>Ali</t></r><r><t>ce</t></r></si><si><t>PRIVATE orphan</t></si><si><t>PRIVATE hidden</t></si></sst>"),
+            ("xl/worksheets/a.xml","<worksheet><sheetData><row><c t='s'><v>0</v></c></row></sheetData></worksheet>"),
+            ("xl/worksheets/b.xml",&format!("<worksheet><cols><col min='2' max='2' hidden='1'/></cols><sheetData>
+                <row x:hidden='0' hidden='1'><c><v>PRIVATE collision</v></c></row>
+                <row hidden='true'><c><v>PRIVATE row</v></c></row><row>{row}</row></sheetData></worksheet>")),
+            ("xl/worksheets/c.xml","<worksheet><sheetData><row><c><v>PRIVATE sheet</v></c></row></sheetData></worksheet>"),
+            ("xl/worksheets/d.xml","<worksheet><sheetData><row><c><v>PRIVATE very hidden</v></c></row></sheetData></worksheet>"),
+            ("xl/comments1.xml","<t>PRIVATE comment</t>"),
+            ("customXml/item1.xml","<t>PRIVATE custom</t>"),
+            ("docProps/core.xml","<t>PRIVATE metadata</t>"),
+        ])
+    }
+
+    #[test]
+    fn xlsx_only_referenced_visible_values_in_order() {
+        let bytes = workbook(
+            "<c r='A2' t='s'><v>0</v></c><c t='s'><v>2</v></c>
+            <c t='inlineStr'><is><r><t>foo</t></r><r><t>|bar</t></r></is></c>
+            <c t='str'><f>PRIVATE formula</f><v>cached</v></c><c t='b'><v>1</v></c>
+            <c><f>PRIVATE</f></c><c><v>42</v></c>",
+        );
+        assert_eq!(extract(&bytes).unwrap(),(DocumentFormat::Xlsx,
+            "# Sheet 1\n\n| Alice | foo\\|bar | cached | 1 |  | 42 |\n| --- | --- | --- | --- | --- | --- |\n\n# Sheet 2\n\n| Alice |\n| --- |".into()));
+        assert_eq!(
+            extract(&workbook("<c r='XFD1048576'><v>123</v></c>")),
+            Err(ArchiveLimitExceeded)
+        );
+    }
+
+    #[test]
+    fn xlsx_rejects_ambiguous_ids_and_honors_default_hidden_rows() {
+        let parts = |id| {
+            fixture(&[
+                ("[Content_Types].xml", "<Types/>"),
+                (
+                    "xl/workbook.xml",
+                    &format!("<workbook><sheets><sheet {id}/></sheets></workbook>"),
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    "<Relationships><Relationship Id='a' Target='worksheets/a.xml'/></Relationships>",
+                ),
+                (
+                    "xl/worksheets/a.xml",
+                    "<worksheet><sheetFormatPr zeroHeight='1'/><sheetData>
+                <row><c><v>PRIVATE</v></c></row><row hidden='0'><c><v>42</v></c></row>
+            </sheetData></worksheet>",
+                ),
+            ])
+        };
+        assert_eq!(
+            extract(&parts("r:id='a'")).unwrap().1,
+            "# Sheet 1\n\n| 42 |\n| --- |"
+        );
+        assert!(extract(&parts("x:id='a' r:id='b'")).is_err());
+    }
+
+    fn ods(tables: &str) -> Vec<u8> {
+        fixture(&[
+            ("mimetype","application/vnd.oasis.opendocument.spreadsheet"),
+            ("content.xml",&format!("<office:document-content>
+            <office:automatic-styles><style:style style:name='secret'><style:table-properties table:display='false'/></style:style></office:automatic-styles>
+            <office:body><office:spreadsheet>{tables}</office:spreadsheet></office:body></office:document-content>")),
+        ])
+    }
+
+    #[test]
+    fn ods_ignores_hidden_content_and_empty_repetitions() {
+        let bytes = ods("<table:table table:style-name='secret'><table:table-row><table:table-cell><text:p>PRIVATE style</text:p></table:table-cell></table:table-row></table:table>
+            <table:table table:name='PRIVATE'>
+            <table:table-column table:visibility='collapse'/>
+            <table:table-row table:visibility='filter'><table:table-cell table:number-columns-repeated='2'><text:p>PRIVATE row</text:p></table:table-cell></table:table-row>
+            <table:table-row table:number-rows-repeated='2'>
+            <table:table-cell><text:p>PRIVATE column</text:p></table:table-cell>
+            <table:table-cell table:number-columns-repeated='2'><text:p>A<office:annotation><text:p>PRIVATE</text:p></office:annotation>B</text:p></table:table-cell>
+            <table:table-cell table:number-columns-repeated='1000000000'/></table:table-row>
+            <table:table-row><table:table-cell/><table:table-cell office:string-value='PRIVATE fallback'><text:p text:display='none'>PRIVATE text</text:p></table:table-cell></table:table-row>
+            <table:table-row table:number-rows-repeated='1000000000'><table:table-cell/></table:table-row></table:table>");
+        assert_eq!(
+            extract(&bytes).unwrap(),
+            (
+                DocumentFormat::Ods,
+                "# Sheet 1\n\n| AB | AB |\n| --- | --- |\n| AB | AB |".into()
+            )
+        );
+    }
+
+    #[test]
+    fn cell_and_column_limits_fail_closed() {
+        for (rows, cols) in [(250001, 1), (501, 500), (1, 1025), (usize::MAX, 2)] {
+            let bytes = ods(&format!(
+                "<table><table-row number-rows-repeated='{rows}'><table-cell number-columns-repeated='{cols}'><p>x</p></table-cell></table-row></table>"
+            ));
+            assert_eq!(extract(&bytes), Err(ArchiveLimitExceeded));
+        }
+    }
+
+    #[test]
+    fn pptx_visible_shapes_and_table_in_presentation_order() {
+        let bytes = fixture(&[
+            ("[Content_Types].xml","<Types/>"),
+            ("ppt/presentation.xml","<p:presentation><p:sldIdLst><p:sldId id='258' r:id='b'/><p:sldId id='259' r:id='c'/><p:sldId id='256' r:id='a'/></p:sldIdLst></p:presentation>"),
+            ("ppt/_rels/presentation.xml.rels","<Relationships>
+                <Relationship Id='a' Target='slides/slide1.xml'/><Relationship Id='b' Target='slides/slide2.xml'/><Relationship Id='c' Target='slides/slide3.xml'/></Relationships>"),
+            ("ppt/slides/slide1.xml","<p:sld><p:cSld><p:spTree><p:graphicFrame><a:graphic><a:graphicData>
+                <a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>Table</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl>
+            </a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>"),
+            ("ppt/slides/slide2.xml","<p:sld><p:cSld><p:spTree>
+                <p:sp><p:nvSpPr><p:cNvPr hidden='1'/></p:nvSpPr><p:txBody><a:p><a:t>PRIVATE shape</a:t></a:p></p:txBody></p:sp>
+                <p:sp><p:txBody><a:p><a:r><a:t>Ali</a:t></a:r><a:r><a:t>ce</a:t></a:r></a:p></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"),
+            ("ppt/slides/slide3.xml","<p:sld show='0'><a:p><a:t>PRIVATE slide</a:t></a:p></p:sld>"),
+            ("ppt/notesSlides/notesSlide1.xml","<a:p><a:t>PRIVATE notes</a:t></a:p>"),
+            ("ppt/comments/comment1.xml","<a:p><a:t>PRIVATE comment</a:t></a:p>"),
+        ]);
+        assert_eq!(
+            extract(&bytes).unwrap(),
+            (
+                DocumentFormat::Pptx,
+                "# Slide 1\n\nAlice\n\n# Slide 2\n\n| Table |\n| --- |".into()
+            )
+        );
+    }
+
+    #[test]
+    fn odp_skips_notes_annotations_and_scripts() {
+        let bytes = fixture(&[
+            ("mimetype","application/vnd.oasis.opendocument.presentation"),
+            ("content.xml","<office:document-content><office:body><office:presentation>
+                <draw:page><draw:frame><draw:text-box><text:p>Hello<office:annotation><text:p>PRIVATE comment</text:p></office:annotation></text:p></draw:text-box></draw:frame>
+                <presentation:notes><draw:frame><text:p>PRIVATE notes</text:p></draw:frame></presentation:notes>
+                <office:scripts><text:p>PRIVATE script</text:p></office:scripts></draw:page>
+                <draw:page><draw:frame><table:table><table:table-row><table:table-cell><text:p>World</text:p></table:table-cell></table:table-row></table:table></draw:frame></draw:page>
+            </office:presentation></office:body></office:document-content>"),
+        ]);
+        assert_eq!(
+            extract(&bytes).unwrap(),
+            (
+                DocumentFormat::Odp,
+                "# Slide 1\n\nHello\n\n# Slide 2\n\n| World |\n| --- |".into()
+            )
+        );
+    }
+
+    #[test]
+    fn conflicting_office_roots() {
+        assert_eq!(
+            extract(&fixture(&[
+                ("[Content_Types].xml", "<Types/>"),
+                ("xl/workbook.xml", "<workbook/>"),
+                ("ppt/presentation.xml", "<presentation/>")
+            ])),
+            Err(FormatError::FormatMismatch)
+        );
     }
 }

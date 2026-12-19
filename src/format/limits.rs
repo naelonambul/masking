@@ -8,6 +8,9 @@ pub struct ExtractBudget {
     pub max_extracted_utf8_bytes: usize,
     pub max_xml_depth: usize,
     pub max_xml_attrs: usize,
+    pub max_spreadsheet_cells: usize,
+    pub max_columns: usize,
+    cells: usize,
     total: usize,
 }
 impl Default for ExtractBudget {
@@ -20,11 +23,24 @@ impl Default for ExtractBudget {
             max_extracted_utf8_bytes: 8 * 1024 * 1024,
             max_xml_depth: 128,
             max_xml_attrs: 128,
+            max_spreadsheet_cells: 250_000,
+            max_columns: 1024,
+            cells: 0,
             total: 0,
         }
     }
 }
 impl ExtractBudget {
+    pub fn charge_cells(&mut self, columns: usize, rows: usize) -> Result<(), FormatError> {
+        let count = columns.checked_mul(rows).ok_or(ArchiveLimitExceeded)?;
+        self.cells = self
+            .cells
+            .checked_add(count)
+            .filter(|n| *n <= self.max_spreadsheet_cells)
+            .ok_or(ArchiveLimitExceeded)?;
+        Ok(())
+    }
+
     pub fn charge_entry(&mut self, actual: usize, compressed: u64) -> Result<(), FormatError> {
         let total = self.total.checked_add(actual).ok_or(ArchiveLimitExceeded)?;
         if actual > self.max_entry_bytes
