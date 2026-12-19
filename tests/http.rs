@@ -4,7 +4,11 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use masking::{config::Config, detector::Region, server::router};
+use masking::{
+    config::{Config, LlmApiMode},
+    detector::Region,
+    server::router,
+};
 use reqwest::{
     Client, Response,
     multipart::{Form, Part},
@@ -46,8 +50,28 @@ impl TestApp {
     async fn with_config(mode: &'static str, auth: bool, defaults: Config) -> Self {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
+        let responses_count = calls.clone();
         let mock = Router::new()
             .route("/v1/models", get(|| async { Json(json!({"data":[]})) }))
+            .route(
+                "/v1/responses",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let call = responses_count.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        assert_eq!(headers["authorization"], "Bearer mock-secret");
+                        assert_eq!(body.as_object().unwrap().len(), 3);
+                        assert_eq!(body["model"], "qwen2.5:14b");
+                        assert!(body["instructions"].as_str().unwrap().contains("Extract sensitive personal information"));
+                        assert_eq!(body["input"], "Alice Smith\n");
+                        Json(json!({
+                            "status": if call == 0 { "completed" } else { "incomplete" },
+                            "output":[{"type":"message","status":"completed","content":[
+                                {"type":"output_text","text":r#"{"spans":[{"text":"Alice Smith","category":"PERSON"}]}"#}
+                            ]}]
+                        }))
+                    }
+                }),
+            )
             .route(
                 "/v1/chat/completions",
                 post(move |headers: HeaderMap, Json(body): Json<Value>| {
@@ -155,6 +179,38 @@ impl TestApp {
         .await
         .unwrap()
     }
+}
+
+#[tokio::test]
+async fn responses_end_to_end() {
+    let config = Config {
+        llm_api_mode: LlmApiMode::Responses,
+        ..Config::default()
+    };
+    let app = TestApp::with_config("ok", false, config).await;
+    for expected in ["completed", "failed"] {
+        let response = app.upload("Alice Smith\n", None).await;
+        assert_eq!(response.status(), 202);
+        let job = response.json::<Value>().await.unwrap();
+        let url = format!("{}/api/jobs/{}", app.base, job["job_id"].as_str().unwrap());
+        assert_eq!(app.poll(&url).await["status"], expected);
+        for path in ["preview", "download"] {
+            let response = app
+                .client
+                .get(format!("{url}/{path}"))
+                .send()
+                .await
+                .unwrap();
+            if expected == "completed" {
+                assert_eq!(response.status(), 200);
+                assert_eq!(response.text().await.unwrap(), "[PERSON_1]\n");
+            } else {
+                assert_eq!(response.status(), 409);
+                assert!(response.bytes().await.unwrap().is_empty());
+            }
+        }
+    }
+    assert_eq!(app.calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

@@ -12,9 +12,13 @@
     "AGENTS.md",
     "DECISIONS.md",
     "README.md",
+    "README.ko.md",
     "REVIEW.md",
+    "docs/architecture.md",
     "docs/attribution.md",
     "docs/host-setup.md",
+    "docs/regions-and-formats.md",
+    "docs/verification-report.md",
     "intent.md",
     "spec.md"
   ],

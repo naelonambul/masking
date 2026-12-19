@@ -1,6 +1,27 @@
 use crate::detector::Region;
-use std::{env, net::SocketAddr, path::PathBuf};
+use std::{env, net::SocketAddr, path::PathBuf, str::FromStr};
 use thiserror::Error;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LlmApiMode {
+    #[default]
+    Chat,
+    Responses,
+}
+
+impl FromStr for LlmApiMode {
+    type Err = ConfigError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.eq_ignore_ascii_case("chat") {
+            Ok(Self::Chat)
+        } else if value.eq_ignore_ascii_case("responses") {
+            Ok(Self::Responses)
+        } else {
+            Err(ConfigError("LLM_API_MODE"))
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Config {
@@ -8,6 +29,7 @@ pub struct Config {
     pub bind_addr: SocketAddr,
     pub access_token: Option<String>,
     pub llm_base_url: String,
+    pub llm_api_mode: LlmApiMode,
     pub allow_remote_llm: bool,
     pub llm_model: String,
     pub llm_api_key: Option<String>,
@@ -31,6 +53,7 @@ impl Default for Config {
             bind_addr: ([127, 0, 0, 1], 8080).into(),
             access_token: None,
             llm_base_url: "http://127.0.0.1:11434/v1".into(),
+            llm_api_mode: LlmApiMode::default(),
             allow_remote_llm: false,
             llm_model: "qwen2.5:14b".into(),
             llm_api_key: None,
@@ -72,6 +95,7 @@ impl Config {
         load!(bind_addr, "MASKING_BIND_ADDR");
         c.access_token = optional("MASKING_ACCESS_TOKEN")?;
         load!(llm_base_url, "LLM_BASE_URL");
+        load!(llm_api_mode, "LLM_API_MODE");
         load!(allow_remote_llm, "ALLOW_REMOTE_LLM");
         load!(llm_model, "LLM_MODEL");
         c.llm_api_key = optional("LLM_API_KEY")?;
@@ -128,6 +152,31 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llm_api_mode_from_env() {
+        if let Ok(expected) = env::var("MASKING_TEST_CHILD") {
+            let config = Config::from_env();
+            match expected.as_str() {
+                "chat" => assert_eq!(config.unwrap().llm_api_mode, LlmApiMode::Chat),
+                "responses" => assert_eq!(config.unwrap().llm_api_mode, LlmApiMode::Responses),
+                _ => assert!(matches!(config, Err(ConfigError("LLM_API_MODE")))),
+            }
+            return;
+        }
+        for value in ["chat", "responses", "ReSpOnSeS", "invalid"] {
+            assert!(
+                std::process::Command::new(env::current_exe().unwrap())
+                    .env_clear()
+                    .env("MASKING_TEST_CHILD", value.to_ascii_lowercase())
+                    .env("LLM_API_MODE", value)
+                    .args(["--exact", "config::tests::llm_api_mode_from_env"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
 
     #[test]
     fn regions_from_env() {

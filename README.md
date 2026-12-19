@@ -1,22 +1,40 @@
 # masking
 
-Personal, self-hosted Rust PII masking server powered by a local OpenAI-compatible LLM (Ollama, LM Studio, vLLM, llama-server, etc.) and deterministic Korean PII detectors. Upload text documents, mask sensitive information while preserving document logic and structure, and download the masked file for manual upload to frontier LLMs.
+> [한국어 문서 (README.ko.md)](README.ko.md)
 
-- **One-way masking only**: No original document or PII mapping is persisted on disk.
-- **Hybrid detection**: Combines local LLM JSON span extraction with modular deterministic PII detectors (`GLOBAL` email/card + 12 selectable economic-zone modules: `KR`, `US`, `JP`, `CN`, `EU`, `UK`, `SEA`, `GCC`, `IN`, `CA`, `AU`, `LATAM`) and consistent document-wide placeholders (`[PERSON_1]`, `[PHONE_1]`, etc.).
-- **Multi-format & multilingual encodings**: Supports plain/structured text (`.txt`, `.md`, `.csv`, `.tsv`, `.json`, `.xml`, `.yaml`, `.log` with syntax-safe JSON/XML/CSV masking and UTF-8 / `CP949` / `Shift_JIS` / `GB18030` / `Windows-1252` / `Windows-1256`), pure-Rust office/public/email containers (`.docx`, `.hwpx`, `.odt`, `.xlsx`, `.ods`, `.pptx`, `.odp`, `.ofd`, `.eml`), and isolated-worker digital `.pdf` / hybrid `PDF/A-3` (Factur-X, ZUGFeRD, ZATCA) normalized to `.md` with hidden metadata stripped.
-- **Embedded Web UI**: English-first interface with built-in Korean (`EN` / `한국어`) toggle.
+A personal, self-hosted Rust PII masking server that prepares sensitive documents for frontier AI models (ChatGPT, Claude, Gemini, etc.). Upload a document, mask personal and confidential entities using a local LLM plus modular regional detectors while preserving document logic and structure, and download an anonymized file for manual upload.
+
+## Key capabilities
+
+- **One-way local masking**: Original uploads and raw PII mappings are kept only in memory during processing and discarded immediately on completion or failure.
+- **Hybrid detection (LLM + deterministic rules)**: Combines local LLM JSON span extraction with checksum/format-validated deterministic detectors across **12 global economic zones** (`KR`, `US`, `JP`, `CN`, `EU`, `UK`, `SEA`, `GCC`, `IN`, `CA`, `AU`, `LATAM`) plus always-on `GLOBAL` (`EMAIL`, Luhn-validated `CARD`).
+- **Consistent document-wide placeholders**: Repeated exact entities receive the same placeholder (`[PERSON_1]`, `[ORG_1]`, `[IBAN_1]`, etc.) across chunks, tables, sheets, slides, and embedded invoice XML so frontier models retain logical context.
+- **17 document formats & 6 text encodings**: Plain/structured text (`.txt`, `.md`, `.csv`, `.tsv`, `.json`, `.xml`, `.yaml`, plus `.log` as plain text; syntax-safe JSON/XML/CSV masking; `UTF-8` plus 5 legacy encodings: `CP949/EUC-KR`, `Shift_JIS`, `GB18030`, `Windows-1252`, `Windows-1256`), pure-Rust office/public/email containers (`.docx`, `.hwpx`, `.odt`, `.xlsx`, `.ods`, `.pptx`, `.odp`, `.ofd`, `.eml`), and isolated-worker digital `.pdf` / hybrid invoice `.pdf` normalized to `.md`.
+- **Fail-closed security**: Loopback-only LLM endpoints by default (`ALLOW_REMOTE_LLM=true` required for remote URLs), ZIP/XML/cell/page extraction budgets, isolated PDF worker subprocess (`masking --extract-worker pdf`), anonymous non-executable download filenames (`masked-<id>.<ext>`), and zero PII logging.
+- **Embedded Web UI**: Single binary with an English-first UI and `EN` / `한국어` toggle.
 
 ## Quick start
 
+### 1. Local LLM (`llama.cpp`, Ollama, LM Studio, vLLM)
+
 ```sh
-# Example with Ollama running locally
 LLM_BASE_URL=http://127.0.0.1:11434/v1 \
 LLM_MODEL=qwen2.5:14b \
 cargo run
 ```
 
-Open `http://127.0.0.1:8080` in your browser.
+Open `http://127.0.0.1:8080` in your browser. If your local LLM runs on another machine on your LAN, forward it over SSH (for example `ssh -N -L 127.0.0.1:18081:127.0.0.1:8081 <host>`) and point `LLM_BASE_URL` at `http://127.0.0.1:18081/v1`.
+
+### 2. OpenAI Responses API (explicit remote opt-in)
+
+```sh
+ALLOW_REMOTE_LLM=true \
+LLM_API_MODE=responses \
+LLM_BASE_URL=https://api.openai.com/v1 \
+LLM_MODEL=gpt-6-luna \
+LLM_API_KEY="$OPENAI_API_KEY" \
+cargo run
+```
 
 ## Configuration
 
@@ -24,26 +42,30 @@ Open `http://127.0.0.1:8080` in your browser.
 |---|---|---|
 | `MASKING_BIND_ADDR` | `127.0.0.1:8080` | HTTP server bind address (plain HTTP; pair non-loopback bind with TLS/Tailscale and `MASKING_ACCESS_TOKEN`) |
 | `MASKING_ACCESS_TOKEN` | *(unset)* | Optional bearer / `X-Access-Token` secret required on `/api/*` |
-| `LLM_BASE_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible local LLM base URL (loopback-only unless `ALLOW_REMOTE_LLM=true`) |
+| `LLM_BASE_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible base URL (loopback-only unless `ALLOW_REMOTE_LLM=true`) |
 | `ALLOW_REMOTE_LLM` | `false` | Explicitly opt in to non-loopback `LLM_BASE_URL` hosts |
-| `LLM_MODEL` | `qwen2.5:14b` | Local model identifier |
-| `LLM_API_KEY` | *(unset)* | Optional API key for the local LLM endpoint |
-| `LLM_TIMEOUT_SECS` | `120` | Per-request timeout for local LLM calls |
-| `CHUNK_MAX_CHARS` | `3000` | Maximum characters per masking chunk |
+| `LLM_MODEL` | `qwen2.5:14b` | Model identifier |
+| `LLM_API_MODE` | `chat` | Wire mode: `chat` (`/chat/completions`) or `responses` (`/responses`) |
+| `LLM_API_KEY` | *(unset)* | Optional API key for the LLM endpoint |
+| `LLM_TIMEOUT_SECS` | `120` | Per-request timeout for LLM calls |
+| `CHUNK_MAX_CHARS` | `3000` | Maximum base characters per chunk (+ up to 64-char overlap on each side) |
 | `MAX_UPLOAD_BYTES` | `10485760` | Maximum upload size in bytes (10 MiB) |
-| `MASKING_REGIONS` | `KR` | Comma-separated default economic-zone detector modules (`KR`, `US`, `JP`, `CN`, `EU`, `UK`, `SEA`, `GCC`, `IN`, `CA`, `AU`, `LATAM`, or `none`; overridable per upload) |
+| `MASKING_REGIONS` | `KR` | Comma-separated default economic-zone modules (`KR`, `US`, `JP`, `CN`, `EU`, `UK`, `SEA`, `GCC`, `IN`, `CA`, `AU`, `LATAM`, or `none`; overridable per upload) |
 | `JOB_TTL_SECS` | `1800` | Ephemeral in-memory retention of completed masked output |
 | `MAX_CONCURRENT_JOBS` | `2` | Maximum concurrent masking jobs |
 
-## Verification & repository guardrails
+## Verification summary
 
-```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-python3 scripts/policy.py
-python3 scripts/comment_ratchet.py --base "$BASE"
-python3 -m unittest discover -s scripts/tests -p 'test_*.py'
-```
+- **Automated tests**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (**97 tests**: 73 unit + 24 HTTP/subprocess integration), `scripts/policy.py`, `scripts/comment_ratchet.py`, and `scripts/tests` (66 tests) all pass.
+- **Live local LLM verification**: Verified end-to-end across all **12 economic zones** using `llama.cpp` (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL` + `DFlash-2` on an RTX 3090 24 GiB workstation over loopback SSH tunnel): **12/12 passed with 0 PII leaks** (`1.81s–4.13s` per document).
+- **Live Responses API verification**: Verified end-to-end with `LLM_API_MODE=responses` (`gpt-6-luna` on `https://api.openai.com/v1`, `2s`, 0 PII leaks).
 
-See [intent.md](intent.md), [spec.md](spec.md), [DECISIONS.md](DECISIONS.md), [AGENTS.md](AGENTS.md), [host setup](docs/host-setup.md), [review guidance](REVIEW.md), and [attribution](docs/attribution.md).
+See [docs/verification-report.md](docs/verification-report.md) for full tables, caveats, and unverified paths.
+
+## Documentation
+
+- [Architecture & Security](docs/architecture.md)
+- [Economic Zones & Supported Formats](docs/regions-and-formats.md)
+- [Verification Report](docs/verification-report.md)
+- [Product Intent](intent.md) · [Specification](spec.md) · [Decisions](DECISIONS.md)
+- [Repository Rules](AGENTS.md) · [Host Setup](docs/host-setup.md) · [Review Guidance](REVIEW.md) · [Attribution](docs/attribution.md)
