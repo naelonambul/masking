@@ -1,7 +1,14 @@
 use masking::{config::Config, server::router};
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().skip(1).eq(["--extract-worker", "pdf"]) {
+        return Ok(masking::format::pdf::run_worker_stdio()?);
+    }
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .init();

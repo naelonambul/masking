@@ -1,6 +1,7 @@
 use super::FormatError::{self, ArchiveLimitExceeded};
 
 pub struct ExtractBudget {
+    pub max_pdf_pages: usize,
     pub max_mime_parts: usize,
     pub max_zip_entries: usize,
     pub max_total_decompressed_bytes: usize,
@@ -17,6 +18,7 @@ pub struct ExtractBudget {
 impl Default for ExtractBudget {
     fn default() -> Self {
         Self {
+            max_pdf_pages: 200,
             max_mime_parts: 128,
             max_zip_entries: 2048,
             max_total_decompressed_bytes: 64 * 1024 * 1024,

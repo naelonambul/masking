@@ -6,7 +6,7 @@ pub(crate) enum Input {
 }
 
 pub(crate) fn classify(bytes: &[u8], name: &str) -> Result<Input, FormatError> {
-    if bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") || bytes.starts_with(b"%PDF-") {
+    if bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
         return Err(FormatError::UnsupportedFormat);
     }
     let ext = name
@@ -25,6 +25,16 @@ pub(crate) fn classify(bytes: &[u8], name: &str) -> Result<Input, FormatError> {
         "odp" => Some(F::Odp),
         _ => None,
     };
+    if bytes.starts_with(b"%PDF-") {
+        return if hint.is_some() {
+            Err(FormatError::FormatMismatch)
+        } else {
+            Ok(Input::Package(Some(F::Pdf)))
+        };
+    }
+    if ext == "pdf" {
+        return Err(FormatError::FormatMismatch);
+    }
     if matches!(
         bytes.get(..4),
         Some(b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
@@ -64,12 +74,16 @@ pub(crate) fn extract(bytes: &[u8], hint: Option<F>) -> Result<(F, String), Form
 
 #[test]
 fn binary_signatures() {
-    for bytes in [b"%PDF-1.7", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"] {
-        assert!(matches!(
-            classify(bytes, "a.txt"),
-            Err(FormatError::UnsupportedFormat)
-        ));
-    }
+    assert!(matches!(
+        classify(b"%PDF-1.7", "a.txt"),
+        Ok(Input::Package(Some(F::Pdf)))
+    ));
+    assert!(classify(b"hello", "a.pdf").is_err());
+    let bytes = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1";
+    assert!(matches!(
+        classify(bytes, "a.txt"),
+        Err(FormatError::UnsupportedFormat)
+    ));
     assert!(classify(b"hello", "a.docx").is_err());
     assert!(matches!(
         classify(b"PK\x03\x04", "a.txt"),

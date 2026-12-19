@@ -66,7 +66,11 @@ impl TestApp {
                             sleep(Duration::from_millis(150)).await
                         }
                         let mut spans = Vec::new();
-                        for (text, category) in [("홍길동", "PERSON"), ("서울회사", "ORG")] {
+                        for (text, category) in [
+                            ("홍길동", "PERSON"),
+                            ("서울회사", "ORG"),
+                            ("Alice Smith", "PERSON"),
+                        ] {
                             if chunk.contains(text) {
                                 spans.push(json!({"text":text,"category":category}))
                             }
@@ -89,6 +93,7 @@ impl TestApp {
                 }),
             );
         let config = Config {
+            pdf_worker_bin: Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_masking"))),
             llm_base_url: format!("{}/v1", serve(mock).await),
             llm_api_key: Some("mock-secret".into()),
             access_token: auth.then(|| "private-token".into()),
@@ -575,7 +580,7 @@ async fn health_advertises_formats_and_encodings() {
         health["supported_formats"],
         json!([
             "txt", "md", "csv", "tsv", "json", "xml", "yaml", "docx", "hwpx", "odt", "xlsx", "ods",
-            "pptx", "odp", "eml", "ofd"
+            "pptx", "odp", "eml", "ofd", "pdf"
         ])
     );
     assert_eq!(
@@ -1083,4 +1088,51 @@ async fn email_and_ofd_share_document_wide_masking() {
             assert!(!text.contains(raw));
         }
     }
+}
+
+#[path = "support/pdf.rs"]
+mod pdf_fixtures;
+
+#[tokio::test]
+async fn pdf_worker_masks_pages_and_invoices_together() {
+    use pdf_fixtures::*;
+    let app = TestApp::start("formats", false).await;
+    for root in [None, Some("Invoice"), Some("CrossIndustryInvoice")] {
+        let xml = root.map(invoice_xml);
+        let attachments: Vec<_> = xml.iter().map(String::as_bytes).collect();
+        let data = pdf(&[Some(VISIBLE); 2], &attachments, false);
+        let form = document("pdf", data).text("regions", "EU");
+        let (_, text) = app.masked_document(form, "pdf", "md").await;
+        let mut expected =
+            String::from("# Page 1\n\n[PERSON_1] [IBAN_1]\n\n# Page 2\n\n[PERSON_1] [IBAN_1]\n\n");
+        if root.is_some() {
+            expected.push_str("# Embedded Invoice Data\n\nName: [PERSON_1]\n\nIBAN: [IBAN_1]\n\n");
+        }
+        assert_eq!(text, expected);
+        assert!(!text.contains("CANARY"));
+    }
+}
+
+#[tokio::test]
+async fn pdf_worker_rejects_scans_and_encryption() {
+    use pdf_fixtures::*;
+    let app = TestApp::start("formats", false).await;
+    for (data, error) in [
+        (pdf(&[None], &[], false), "Document requires OCR"),
+        (pdf(&[Some(VISIBLE)], &[], true), "Encrypted document"),
+    ] {
+        let (url, _) = app.queue_document(document("pdf", data), "pdf", "md").await;
+        let info = app.poll(&url).await;
+        assert_eq!(info["status"], "failed");
+        assert_eq!(info["error"], error);
+        let response = app
+            .client
+            .get(format!("{url}/download"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(response.bytes().await.unwrap().is_empty());
+    }
+    assert_eq!(app.calls.load(Ordering::SeqCst), 0);
 }

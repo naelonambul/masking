@@ -8,6 +8,7 @@ mod ofd;
 mod office;
 mod ooxml;
 mod package;
+pub mod pdf;
 pub(crate) mod plain;
 mod slides;
 pub(crate) mod structured;
@@ -37,6 +38,7 @@ pub enum DocumentFormat {
     Odp,
     Eml,
     Ofd,
+    Pdf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -66,7 +68,8 @@ impl DocumentFormat {
             | Self::Pptx
             | Self::Odp
             | Self::Eml
-            | Self::Ofd => OutputFormat::Markdown,
+            | Self::Ofd
+            | Self::Pdf => OutputFormat::Markdown,
             Self::Csv => OutputFormat::Csv,
             Self::Tsv => OutputFormat::Tsv,
             Self::Json => OutputFormat::Json,
@@ -106,7 +109,7 @@ pub enum TextEncoding {
     Windows1256,
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error, Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum FormatError {
     #[error("Unsupported document format")]
     UnsupportedFormat,
@@ -126,6 +129,10 @@ pub enum FormatError {
     UnsupportedContent,
     #[error("Incomplete document extraction")]
     IncompleteExtraction,
+    #[error("Document requires OCR")]
+    OcrRequired,
+    #[error("Document extraction timed out")]
+    ExtractionTimeout,
     #[error("Invalid document output")]
     InvalidOutput,
 }

@@ -1,5 +1,5 @@
 use crate::detector::Region;
-use std::{env, net::SocketAddr};
+use std::{env, net::SocketAddr, path::PathBuf};
 use thiserror::Error;
 
 #[derive(Clone)]
@@ -13,6 +13,8 @@ pub struct Config {
     pub llm_api_key: Option<String>,
     pub llm_timeout_secs: u64,
     pub chunk_max_chars: usize,
+    pub pdf_worker_bin: Option<PathBuf>,
+    pub pdf_worker_timeout_secs: u64,
     pub max_upload_bytes: usize,
     pub job_ttl_secs: u64,
     pub max_concurrent_jobs: usize,
@@ -34,6 +36,8 @@ impl Default for Config {
             llm_api_key: None,
             llm_timeout_secs: 120,
             chunk_max_chars: 3000,
+            pdf_worker_bin: None,
+            pdf_worker_timeout_secs: 15,
             max_upload_bytes: 10485760,
             job_ttl_secs: 1800,
             max_concurrent_jobs: 2,

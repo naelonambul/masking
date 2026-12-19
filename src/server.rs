@@ -75,7 +75,7 @@ async fn health(State(app): State<App>) -> Json<Value> {
     let c = &app.config;
     Json(json!({
         "status":"ok",
-        "supported_formats":["txt","md","csv","tsv","json","xml","yaml","docx","hwpx","odt","xlsx","ods","pptx","odp","eml","ofd"],
+        "supported_formats":["txt","md","csv","tsv","json","xml","yaml","docx","hwpx","odt","xlsx","ods","pptx","odp","eml","ofd","pdf"],
         "supported_encodings":["auto","utf-8","cp949","shift_jis","gb18030","windows-1252","windows-1256"],
         "llm_base_url":c.llm_base_url,
         "llm_model":c.llm_model,

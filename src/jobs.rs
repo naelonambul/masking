@@ -1,7 +1,7 @@
 use crate::{
     config::Config,
     detector::Region,
-    format::{DocumentFormat, OutputFormat, detect, structured},
+    format::{DocumentFormat, OutputFormat, detect, pdf, structured},
     llm::OpenAiCompatibleClient,
     masking::{self, Counts},
 };
@@ -74,6 +74,8 @@ pub struct Jobs {
     entries: Mutex<HashMap<Uuid, Job>>,
     workers: Semaphore,
     admission: Arc<Semaphore>,
+    pdf_worker_bin: Option<std::path::PathBuf>,
+    pdf_worker_timeout: Duration,
     ttl: Duration,
     chunk_max_chars: usize,
     max_retained_bytes: usize,
@@ -131,6 +133,8 @@ impl Jobs {
             admission: Arc::new(Semaphore::new(
                 (2 * c.max_concurrent_jobs).min(Semaphore::MAX_PERMITS),
             )),
+            pdf_worker_bin: c.pdf_worker_bin.clone(),
+            pdf_worker_timeout: Duration::from_secs(c.pdf_worker_timeout_secs),
             ttl,
             chunk_max_chars: c.chunk_max_chars,
             max_retained_bytes: c.max_upload_bytes.saturating_mul(4).max(16 * 1024 * 1024),
@@ -236,6 +240,20 @@ impl Jobs {
             Upload::Text {
                 format, text, ends, ..
             } => (format, text, ends),
+            Upload::Package {
+                hint: Some(Pdf),
+                bytes,
+            } => {
+                let bin = match &self.pdf_worker_bin {
+                    Some(path) => path.clone(),
+                    None => std::env::current_exe().map_err(|_| "Document extraction stopped")?,
+                };
+                let text = pdf::extract_via_worker(&bytes, &bin, self.pdf_worker_timeout)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                let ends = crate::text::chunk_ends(&text, self.chunk_max_chars);
+                (Pdf, text, ends)
+            }
             Upload::Package { hint, bytes } => {
                 let max = self.chunk_max_chars;
                 tokio::task::spawn_blocking(move || {
