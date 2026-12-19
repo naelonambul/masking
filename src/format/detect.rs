@@ -1,4 +1,4 @@
-use super::{DocumentFormat as F, FormatError, package};
+use super::{DocumentFormat as F, FormatError, email, package};
 
 pub(crate) enum Input {
     Text(F),
@@ -14,6 +14,8 @@ pub(crate) fn classify(bytes: &[u8], name: &str) -> Result<Input, FormatError> {
         .map_or("", |(_, ext)| ext)
         .to_ascii_lowercase();
     let hint = match ext.as_str() {
+        "ofd" => Some(F::Ofd),
+        "eml" => Some(F::Eml),
         "docx" => Some(F::Docx),
         "hwpx" => Some(F::Hwpx),
         "odt" => Some(F::Odt),
@@ -27,6 +29,12 @@ pub(crate) fn classify(bytes: &[u8], name: &str) -> Result<Input, FormatError> {
         bytes.get(..4),
         Some(b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
     ) {
+        if hint == Some(F::Eml) {
+            return Err(FormatError::FormatMismatch);
+        }
+        return Ok(Input::Package(hint));
+    }
+    if hint == Some(F::Eml) {
         return Ok(Input::Package(hint));
     }
     if hint.is_some() {
@@ -44,6 +52,9 @@ pub(crate) fn classify(bytes: &[u8], name: &str) -> Result<Input, FormatError> {
 }
 
 pub(crate) fn extract(bytes: &[u8], hint: Option<F>) -> Result<(F, String), FormatError> {
+    if hint == Some(F::Eml) {
+        return Ok((F::Eml, email::extract(bytes)?));
+    }
     let (format, text) = package::extract(bytes)?;
     if hint.is_some_and(|h| h != format) {
         return Err(FormatError::FormatMismatch);

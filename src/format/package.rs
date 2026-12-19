@@ -1,4 +1,4 @@
-use super::{DocumentFormat, FormatError, hwpx, limits::ExtractBudget, odf, ooxml, xml};
+use super::{DocumentFormat, FormatError, hwpx, limits::ExtractBudget, odf, ofd, ooxml, xml};
 use std::io::{Cursor, Read};
 use zip::{CompressionMethod, ZipArchive, result::ZipError};
 
@@ -51,6 +51,22 @@ pub(super) fn extract(bytes: &[u8]) -> Result<(DocumentFormat, String), FormatEr
         return Err(IncompleteExtraction);
     }
 
+    let is_ofd = archive.file_names().any(|name| name == "OFD.xml");
+    if is_ofd
+        && archive.file_names().any(|name| {
+            matches!(
+                name,
+                "[Content_Types].xml"
+                    | "word/document.xml"
+                    | "xl/workbook.xml"
+                    | "ppt/presentation.xml"
+                    | "content.xml"
+                    | "Contents/content.hpf"
+            ) || hwpx::section(name).is_some()
+        })
+    {
+        return Err(FormatError::FormatMismatch);
+    }
     let mut parts = std::collections::HashMap::new();
     let mut word = None;
     let mut types = false;
@@ -108,6 +124,12 @@ pub(super) fn extract(bytes: &[u8]) -> Result<(DocumentFormat, String), FormatEr
         if data.len() as u64 != file.size() {
             return Err(IncompleteExtraction);
         }
+        if is_ofd {
+            if file.name().ends_with(".xml") {
+                parts.insert(file.name().to_owned(), data);
+            }
+            continue;
+        }
         let text = |data| String::from_utf8(data).map_err(|_| FormatError::InvalidEncoding);
         match file.name() {
             "word/document.xml" => word = Some(text(data)?),
@@ -145,8 +167,9 @@ pub(super) fn extract(bytes: &[u8]) -> Result<(DocumentFormat, String), FormatEr
         }
     }
 
-    use DocumentFormat::{Docx, Hwpx, Odp, Ods, Odt, Pptx, Xlsx};
+    use DocumentFormat::{Docx, Hwpx, Odp, Ods, Odt, Ofd, Pptx, Xlsx};
     let mut candidates = [
+        (is_ofd, Ofd),
         (types && word.is_some(), Docx),
         (types && parts.contains_key("xl/workbook.xml"), Xlsx),
         (types && parts.contains_key("ppt/presentation.xml"), Pptx),
@@ -175,6 +198,7 @@ pub(super) fn extract(bytes: &[u8]) -> Result<(DocumentFormat, String), FormatEr
     }
     let mut output = Markdown::new(budget.max_extracted_utf8_bytes);
     match format {
+        Ofd => ofd::render(&parts, &mut output)?,
         Docx => output.parse(
             &word.ok_or(IncompleteExtraction)?,
             &["document", "body"],
@@ -229,7 +253,7 @@ pub(super) enum Element {
 }
 
 pub(super) struct Markdown {
-    text: String,
+    pub(super) text: String,
     limit: usize,
     pub(super) visible: bool,
 }
@@ -427,6 +451,109 @@ mod tests {
             zip.write_all(text.as_bytes()).unwrap();
         }
         zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn ofd_declared_order_and_visible_text_only() {
+        let bytes = fixture(&[
+            (
+                "OFD.xml",
+                "<ofd:OFD xmlns:ofd='http://www.ofdspec.org/2016'><ofd:DocBody><ofd:DocInfo><ofd:Author>CANARY</ofd:Author></ofd:DocInfo><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot><ofd:Signatures>Signatures.xml</ofd:Signatures></ofd:DocBody></ofd:OFD>",
+            ),
+            (
+                "Doc_0/Document.xml",
+                "<Document><Pages><Page BaseLoc='Pages/Page_1/Content.xml'/><Page BaseLoc='Pages/Page_0/Content.xml'/></Pages><Attachments>Attachments.xml</Attachments></Document>",
+            ),
+            (
+                "Doc_0/Pages/Page_0/Content.xml",
+                "<Page><Content><Layer><TextObject><TextCode>010-1234-5678</TextCode></TextObject></Layer></Content></Page>",
+            ),
+            (
+                "Doc_0/Pages/Page_1/Content.xml",
+                "<Page><Content><Layer><TextObject><TextCode>1101051949</TextCode><TextCode>1231002X 010-1234-5678</TextCode></TextObject><TextObject Visible='false'><TextCode>CANARY</TextCode></TextObject></Layer></Content></Page>",
+            ),
+            (
+                "Signatures.xml",
+                "<TextObject><TextCode>CANARY</TextCode></TextObject>",
+            ),
+            (
+                "Doc_0/Attachments.xml",
+                "<TextObject><TextCode>CANARY</TextCode></TextObject>",
+            ),
+            ("Doc_0/Attachments/private.txt", "CANARY"),
+        ]);
+        assert_eq!(
+            extract(&bytes).unwrap(),
+            (
+                DocumentFormat::Ofd,
+                "# Page 1\n\n11010519491231002X 010-1234-5678\n\n# Page 2\n\n010-1234-5678".into()
+            )
+        );
+    }
+
+    #[test]
+    fn ofd_rejects_invalid_references_and_empty_pages() {
+        let root = (
+            "OFD.xml",
+            "<OFD><DocBody><DocRoot>Doc_0/Document.xml</DocRoot></DocBody></OFD>",
+        );
+        let document = (
+            "Doc_0/Document.xml",
+            "<Document><Pages><Page BaseLoc='Content.xml'/></Pages></Document>",
+        );
+        assert_eq!(extract(&fixture(&[root])), Err(IncompleteExtraction));
+        assert_eq!(
+            extract(&fixture(&[root, document])),
+            Err(IncompleteExtraction)
+        );
+        assert_eq!(
+            extract(&fixture(&[
+                root,
+                document,
+                ("Doc_0/Content.xml", "<Page><Content/></Page>")
+            ])),
+            Err(IncompleteExtraction)
+        );
+        let partial = root.1.replace("</OFD>", "<DocBody/></OFD>");
+        assert_eq!(
+            extract(&fixture(&[
+                ("OFD.xml", &partial),
+                document,
+                (
+                    "Doc_0/Content.xml",
+                    "<Page><Content><TextObject><TextCode>valid</TextCode></TextObject></Content></Page>"
+                )
+            ])),
+            Err(IncompleteExtraction)
+        );
+        for xml in ["<OFD>", "<!DOCTYPE OFD><OFD/>"] {
+            assert_eq!(
+                extract(&fixture(&[("OFD.xml", xml)])),
+                Err(FormatError::UnsafeXml)
+            );
+        }
+        for extra in ["content.xml", "[Content_Types].xml", "Contents/content.hpf"] {
+            assert_eq!(
+                extract(&fixture(&[root, (extra, "")])),
+                Err(FormatError::FormatMismatch)
+            );
+        }
+        for pages in [
+            "<Page BaseLoc='../Content.xml'/>",
+            "<Page BaseLoc='Attachments/Content.xml'/>",
+            "<Page BaseLoc='Signs/Sign_0/Content.xml'/>",
+            "<Page BaseLoc='Content.xml'/><Page BaseLoc='Content.xml'/>",
+        ] {
+            let doc = format!("<Document><Pages>{pages}</Pages></Document>");
+            assert_eq!(
+                extract(&fixture(&[
+                    root,
+                    (document.0, &doc),
+                    ("Doc_0/Content.xml", "<Page><Content/></Page>")
+                ])),
+                Err(FormatError::FormatMismatch)
+            );
+        }
     }
 
     #[test]

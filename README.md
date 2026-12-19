@@ -4,7 +4,7 @@ Personal, self-hosted Rust PII masking server powered by a local OpenAI-compatib
 
 - **One-way masking only**: No original document or PII mapping is persisted on disk.
 - **Hybrid detection**: Combines local LLM JSON span extraction with modular deterministic PII detectors (`GLOBAL` email/card + 12 selectable economic-zone modules: `KR`, `US`, `JP`, `CN`, `EU`, `UK`, `SEA`, `GCC`, `IN`, `CA`, `AU`, `LATAM`) and consistent document-wide placeholders (`[PERSON_1]`, `[PHONE_1]`, etc.).
-- **Multi-format & multilingual encodings**: Supports plain/structured text (`.txt`, `.md`, `.csv`, `.tsv`, `.json`, `.xml`, `.yaml`, `.log` with syntax-safe JSON/XML/CSV masking and UTF-8 / `CP949` / `Shift_JIS` / `GB18030` / `Windows-1252` / `Windows-1256`) plus pure-Rust office & public-sector containers (`.docx`, `.hwpx`, `.odt`, `.xlsx`, `.ods`, `.pptx`, `.odp` normalized to `.md` with hidden metadata stripped).
+- **Multi-format & multilingual encodings**: Supports plain/structured text (`.txt`, `.md`, `.csv`, `.tsv`, `.json`, `.xml`, `.yaml`, `.log` with syntax-safe JSON/XML/CSV masking and UTF-8 / `CP949` / `Shift_JIS` / `GB18030` / `Windows-1252` / `Windows-1256`) plus pure-Rust office, public-sector & email containers (`.docx`, `.hwpx`, `.odt`, `.xlsx`, `.ods`, `.pptx`, `.odp`, `.ofd`, `.eml` normalized to `.md` with hidden metadata stripped).
 - **Embedded Web UI**: English-first interface with built-in Korean (`EN` / `한국어`) toggle.
 
 ## Quick start

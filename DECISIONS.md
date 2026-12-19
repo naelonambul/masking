@@ -31,3 +31,7 @@ Add a pure-Rust `src/format/` adapter layer orthogonal to regional PII detectors
 ## 2026-12-20 — Phase 2C spreadsheet and presentation containers
 
 Extend the pure-Rust ZIP+XML adapter layer to `.xlsx`, `.ods`, `.pptx`, and `.odp`, normalized to Markdown (`.md`) with neutral sheet/slide headings (`# Sheet 1`, `# Slide 1`). Exclude hidden sheets/rows/columns, raw formulas, unreferenced shared strings, hidden slides, speaker notes, comments, and document properties, and enforce a bounded spreadsheet cell budget (250,000 visited cells). Rationale: preserves cross-sheet and cross-slide entity consistency for frontier LLM analysis while preventing PII leakage from hidden workbook/deck surfaces and sparse-coordinate DoS. (Owner approval of phased roadmap; no issue/PR link yet.)
+
+## 2026-12-20 — Phase 2D EML and China OFD adapters
+
+Add pure-Rust `.eml` (using `mail-parser`, allowlisted `Subject`/`From`/`To`/`Cc`/`Date` headers and `text/plain` body, bounded to 128 MIME parts, rejecting encrypted or HTML-only messages and excluding routing headers/attachments) and `.ofd` (China GB/T 33190 ZIP+XML container over `package.rs`/`xml.rs`, extracting ordered page `<TextCode>` content while excluding signatures, attachments, and `DocInfo` metadata), both normalized to `.md`. Rationale: covers email workflows and China public/e-fapiao documents while preserving strict fail-closed privacy boundaries. (Owner approval of phased roadmap; no issue/PR link yet.)

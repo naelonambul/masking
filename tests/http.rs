@@ -575,7 +575,7 @@ async fn health_advertises_formats_and_encodings() {
         health["supported_formats"],
         json!([
             "txt", "md", "csv", "tsv", "json", "xml", "yaml", "docx", "hwpx", "odt", "xlsx", "ods",
-            "pptx", "odp"
+            "pptx", "odp", "eml", "ofd"
         ])
     );
     assert_eq!(
@@ -1032,6 +1032,55 @@ async fn spreadsheets_and_slides_mask_across_sections_and_regions() {
         assert!(two.contains("[SSN_1] [IBAN_1]"), "{ext}");
         for private in [first, "DE89370400440532013000", "CANARY"] {
             assert!(!text.contains(private), "{ext}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn email_and_ofd_share_document_wide_masking() {
+    let app = TestApp::start("formats", false).await;
+    let identifiers = "11010519491231002X 123-45-6789 900101-1234567";
+    let email = format!(
+        "From: =?UTF-8?B?7ZmN6ri464+Z?= <user@example.com>\r\nReceived: CANARY\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n홍길동 user@example.com {identifiers}"
+    );
+    let page = format!(
+        "<Page><Content><Layer><TextObject><TextCode>홍길동 user@example.com {identifiers}</TextCode></TextObject></Layer></Content></Page>"
+    );
+    let ofd = package(&[
+        (
+            "OFD.xml",
+            "<OFD><DocBody><DocInfo>CANARY</DocInfo><DocRoot>Doc_0/Document.xml</DocRoot></DocBody></OFD>",
+        ),
+        (
+            "Doc_0/Document.xml",
+            "<Document><Pages><Page BaseLoc='Pages/Page_0/Content.xml'/><Page BaseLoc='Pages/Page_1/Content.xml'/></Pages></Document>",
+        ),
+        ("Doc_0/Pages/Page_0/Content.xml", &page),
+        ("Doc_0/Pages/Page_1/Content.xml", &page),
+    ]);
+    for (ext, bytes, heading) in [
+        ("eml", email.into_bytes(), "# Email"),
+        ("ofd", ofd, "# Page 1"),
+    ] {
+        let form = document(ext, bytes).text("regions", "CN,US,KR");
+        let (_, text) = app.masked_document(form, ext, "md").await;
+        assert!(text.starts_with(heading));
+        assert_eq!(text.matches("[PERSON_1]").count(), 2, "{text}");
+        assert_eq!(text.matches("[EMAIL_1]").count(), 2, "{text}");
+        assert_eq!(
+            text.matches("[CN_ID_1] [SSN_1] [RRN_1]").count(),
+            if ext == "ofd" { 2 } else { 1 },
+            "{text}"
+        );
+        for raw in [
+            "CANARY",
+            "홍길동",
+            "user@example.com",
+            "11010519491231002X",
+            "123-45-6789",
+            "900101-1234567",
+        ] {
+            assert!(!text.contains(raw));
         }
     }
 }

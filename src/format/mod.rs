@@ -1,8 +1,10 @@
 pub(crate) mod detect;
+mod email;
 mod grid;
 mod hwpx;
 mod limits;
 mod odf;
+mod ofd;
 mod office;
 mod ooxml;
 mod package;
@@ -33,6 +35,8 @@ pub enum DocumentFormat {
     Ods,
     Pptx,
     Odp,
+    Eml,
+    Ofd,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -60,7 +64,9 @@ impl DocumentFormat {
             | Self::Xlsx
             | Self::Ods
             | Self::Pptx
-            | Self::Odp => OutputFormat::Markdown,
+            | Self::Odp
+            | Self::Eml
+            | Self::Ofd => OutputFormat::Markdown,
             Self::Csv => OutputFormat::Csv,
             Self::Tsv => OutputFormat::Tsv,
             Self::Json => OutputFormat::Json,
