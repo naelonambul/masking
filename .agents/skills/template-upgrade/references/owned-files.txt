@@ -1,0 +1,17 @@
+.agents/skills/change-execution/SKILL.md
+.agents/skills/repository-quality/SKILL.md
+.agents/skills/sdlc-artifacts/SKILL.md
+.agents/skills/template-upgrade/SKILL.md
+.agents/skills/template-upgrade/references/migrations.md
+.agents/skills/template-upgrade/references/owned-files.txt
+.agents/skills/verification-map/SKILL.md
+.claude/skills/change-execution
+.claude/skills/repository-quality
+.claude/skills/sdlc-artifacts
+.claude/skills/template-upgrade
+.claude/skills/verification-map
+scripts/comment_ratchet.py
+scripts/policy.py
+scripts/tests/test_comments.py
+scripts/tests/test_text_policy.py
+scripts/tests/test_workflow.py

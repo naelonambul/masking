@@ -1,0 +1,64 @@
+name: repository
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guardrails:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+      - name: Resolve comparison base
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          base="$PUSH_BASE"
+          if [[ "$EVENT" == pull_request ]]; then
+            base="$PR_BASE"
+          elif [[ "$base" == 0000000000000000000000000000000000000000 ]]; then
+            base=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+          fi
+          if [[ -z "$base" ]] || ! git cat-file -e "$base^{tree}"; then
+            echo "Unavailable comparison base '$base'" >&2
+            exit 1
+          fi
+          echo "BASE=$base" >> "$GITHUB_ENV"
+      - run: python3 scripts/policy.py
+      - run: python3 scripts/comment_ratchet.py --base "$BASE"
+      - run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+
+  summary:
+    if: always()
+    needs: [guardrails]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          for job, v in needs.items():
+              print(f"{job}: {v['result']}")
+          sys.exit(0 if needs and all(v["result"] == "success" for v in needs.values()) else 1)
+          PY

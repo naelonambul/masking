@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "max_total_bytes": 65536,
+  "allowed_markdown": [
+    ".agents/skills/change-execution/SKILL.md",
+    ".agents/skills/repository-quality/SKILL.md",
+    ".agents/skills/sdlc-artifacts/SKILL.md",
+    ".agents/skills/template-upgrade/SKILL.md",
+    ".agents/skills/template-upgrade/references/migrations.md",
+    ".agents/skills/verification-map/SKILL.md",
+    ".github/pull_request_template.md",
+    "AGENTS.md",
+    "DECISIONS.md",
+    "README.md",
+    "REVIEW.md",
+    "docs/attribution.md",
+    "docs/host-setup.md",
+    "intent.md",
+    "spec.md"
+  ],
+  "forbidden_components": [
+    "__pycache__",
+    ".evidence",
+    ".cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "node_modules"
+  ],
+  "forbidden_suffixes": [
+    ".pyc",
+    ".pyo",
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx"
+  ],
+  "owned_inventory": ".agents/skills/template-upgrade/references/owned-files.txt"
+}
