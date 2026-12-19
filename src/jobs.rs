@@ -1,6 +1,7 @@
 use crate::{
     config::Config,
     detector::Region,
+    format::{DocumentFormat, OutputFormat, detect, structured},
     llm::OpenAiCompatibleClient,
     masking::{self, Counts},
 };
@@ -23,11 +24,37 @@ enum Status {
     Failed,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Stage {
+    Queued,
+    Extracting,
+    Masking,
+    Completed,
+    Failed,
+}
+
+pub enum Upload {
+    Text {
+        format: DocumentFormat,
+        text: String,
+        ends: Vec<usize>,
+        encoding: &'static str,
+    },
+    Package {
+        hint: Option<DocumentFormat>,
+        bytes: Vec<u8>,
+    },
+}
+
 #[derive(Clone, Serialize)]
 pub struct Info {
     job_id: Uuid,
     pub regions: Vec<&'static str>,
     status: Status,
+    stage: Stage,
+    input_format: Option<DocumentFormat>,
+    output_format: OutputFormat,
     total_chunks: usize,
     completed_chunks: usize,
     detected_encoding: &'static str,
@@ -48,6 +75,7 @@ pub struct Jobs {
     workers: Semaphore,
     admission: Arc<Semaphore>,
     ttl: Duration,
+    chunk_max_chars: usize,
     max_retained_bytes: usize,
     pub model: OpenAiCompatibleClient,
 }
@@ -79,6 +107,7 @@ impl Job {
         self.output = None;
         self.info.error = Some(error);
         self.info.status = Status::Failed;
+        self.info.stage = Stage::Failed;
         self.finish();
     }
 
@@ -103,6 +132,7 @@ impl Jobs {
                 (2 * c.max_concurrent_jobs).min(Semaphore::MAX_PERMITS),
             )),
             ttl,
+            chunk_max_chars: c.chunk_max_chars,
             max_retained_bytes: c.max_upload_bytes.saturating_mul(4).max(16 * 1024 * 1024),
             model: OpenAiCompatibleClient::new(c)?,
         });
@@ -133,21 +163,31 @@ impl Jobs {
     pub fn enqueue(
         self: &Arc<Self>,
         admission: tokio::sync::OwnedSemaphorePermit,
-        text: String,
-        ends: Vec<usize>,
-        encoding: &'static str,
-        filename: &str,
+        upload: Upload,
         regions: Vec<Region>,
     ) -> Info {
         let id = Uuid::new_v4();
+        let (input_format, total_chunks, encoding) = match &upload {
+            Upload::Text {
+                format,
+                ends,
+                encoding,
+                ..
+            } => (Some(*format), ends.len(), *encoding),
+            Upload::Package { hint, .. } => (*hint, 0, "utf-8"),
+        };
+        let output_format = input_format.map_or(OutputFormat::Markdown, DocumentFormat::output);
         let info = Info {
+            input_format,
+            output_format,
+            stage: Stage::Queued,
             job_id: id,
             regions: regions.iter().map(Region::code).collect(),
             status: Status::Queued,
-            total_chunks: ends.len(),
+            total_chunks,
             completed_chunks: 0,
             detected_encoding: encoding,
-            output_filename: crate::text::filename(filename, id),
+            output_filename: output_format.filename(id),
             category_counts: Counts::new(),
             error: None,
             created_at_unix: now(),
@@ -169,19 +209,75 @@ impl Jobs {
         tokio::spawn(async move {
             let jobs = &guard.jobs;
             let _permit = jobs.workers.acquire().await.unwrap();
-            jobs.entries().get_mut(&id).unwrap().info.status = Status::Running;
-            let result = masking::mask(&text, &ends, &regions, &jobs.model, || {
-                jobs.entries().get_mut(&id).unwrap().info.completed_chunks += 1;
-            })
-            .await;
-            drop(text);
+            let result = jobs.run(id, upload, &regions).await;
             jobs.complete(id, result);
             drop(admission);
         });
         info
     }
 
-    fn complete(&self, id: Uuid, result: Result<(String, Counts), crate::llm::ExtractError>) {
+    async fn run(
+        &self,
+        id: Uuid,
+        upload: Upload,
+        regions: &[Region],
+    ) -> Result<(String, Counts), String> {
+        use DocumentFormat::*;
+        {
+            let mut entries = self.entries();
+            let info = &mut entries.get_mut(&id).unwrap().info;
+            info.status = Status::Running;
+            info.stage = match upload {
+                Upload::Package { .. } => Stage::Extracting,
+                _ => Stage::Masking,
+            };
+        }
+        let (format, text, ends) = match upload {
+            Upload::Text {
+                format, text, ends, ..
+            } => (format, text, ends),
+            Upload::Package { hint, bytes } => {
+                let max = self.chunk_max_chars;
+                tokio::task::spawn_blocking(move || {
+                    let (format, text) = detect::extract(&bytes, hint)?;
+                    let ends = crate::text::chunk_ends(&text, max);
+                    Ok::<_, crate::format::FormatError>((format, text, ends))
+                })
+                .await
+                .map_err(|_| "Document extraction stopped")?
+                .map_err(|err| err.to_string())?
+            }
+        };
+        let progress = |done, total| {
+            let mut entries = self.entries();
+            let info = &mut entries.get_mut(&id).unwrap().info;
+            info.input_format = Some(format);
+            info.stage = Stage::Masking;
+            info.total_chunks = total;
+            info.completed_chunks = done;
+        };
+        if matches!(format, Json | Xml | Csv | Tsv) {
+            return structured::mask(
+                format,
+                text,
+                self.chunk_max_chars,
+                regions,
+                &self.model,
+                progress,
+            )
+            .await;
+        }
+        progress(0, ends.len());
+        let mut done = 0;
+        masking::mask(&text, &ends, regions, &self.model, || {
+            done += 1;
+            progress(done, ends.len());
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    fn complete(&self, id: Uuid, result: Result<(String, Counts), String>) {
         let mut entries = self.entries();
         let success = match result {
             Ok((output, counts)) if output.len() <= self.max_retained_bytes => {
@@ -209,13 +305,14 @@ impl Jobs {
                 job.output = Some(Bytes::from(output.into_bytes().into_boxed_slice()));
                 job.info.category_counts = counts;
                 job.info.status = Status::Completed;
+                job.info.stage = Stage::Completed;
                 job.finish();
                 true
             }
             other => {
                 let error = other
                     .err()
-                    .map_or_else(|| "Masked output too large".into(), |e| e.to_string());
+                    .unwrap_or_else(|| "Masked output too large".into());
                 entries.get_mut(&id).unwrap().fail(error);
                 false
             }
@@ -236,10 +333,12 @@ mod tests {
         // An invalid byte boundary panics during chunk slicing, before any model request.
         let info = jobs.enqueue(
             jobs.reserve().unwrap(),
-            "한".into(),
-            vec![1],
-            "utf-8",
-            "a.txt",
+            Upload::Text {
+                format: DocumentFormat::PlainText,
+                text: "한".into(),
+                ends: vec![1],
+                encoding: "utf-8",
+            },
             vec![],
         );
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -287,10 +386,12 @@ mod tests {
         let submit = || {
             jobs.enqueue(
                 jobs.reserve().unwrap(),
-                "a".into(),
-                vec![1],
-                "utf-8",
-                "a",
+                Upload::Text {
+                    format: DocumentFormat::PlainText,
+                    text: "a".into(),
+                    ends: vec![1],
+                    encoding: "utf-8",
+                },
                 vec![],
             )
             .job_id

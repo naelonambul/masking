@@ -24,11 +24,20 @@ impl<'a> EntityRegistry<'a> {
     }
 }
 
-fn render(text: &str, mut spans: Vec<Span>) -> (String, Counts) {
+fn render(text: &str, spans: Vec<Span>) -> (String, Counts) {
+    let mut registry = EntityRegistry::default();
+    let output = render_segment(text, spans, &mut registry);
+    (output, registry.counts)
+}
+
+fn render_segment<'a>(
+    text: &'a str,
+    mut spans: Vec<Span>,
+    registry: &mut EntityRegistry<'a>,
+) -> String {
     spans.sort_unstable_by_key(|s| (s.start, s.category));
     let mut spans = spans.into_iter().peekable();
     let mut output = String::with_capacity(text.len());
-    let mut registry = EntityRegistry::default();
     let mut cursor = 0;
     while let Some(first) = spans.next() {
         let mut winner = first;
@@ -47,16 +56,16 @@ fn render(text: &str, mut spans: Vec<Span>) -> (String, Counts) {
         cursor = end;
     }
     output.push_str(&text[cursor..]);
-    (output, registry.counts)
+    output
 }
 
-pub async fn mask(
+async fn matches(
     text: &str,
     ends: &[usize],
     regions: &[Region],
     model: &impl SpanExtractor,
     mut progress: impl FnMut(),
-) -> Result<(String, Counts), ExtractError> {
+) -> Result<Vec<Span>, ExtractError> {
     // Scan across hard chunk boundaries, then merge model matches in document coordinates.
     let mut spans = detector::detect(text, regions);
     let mut known = BTreeMap::new();
@@ -103,7 +112,74 @@ pub async fn mask(
             });
         }
     }
-    Ok(render(text, spans))
+    Ok(spans)
+}
+
+pub async fn mask(
+    text: &str,
+    ends: &[usize],
+    regions: &[Region],
+    model: &impl SpanExtractor,
+    progress: impl FnMut(),
+) -> Result<(String, Counts), ExtractError> {
+    Ok(render(
+        text,
+        matches(text, ends, regions, model, progress).await?,
+    ))
+}
+
+// Keep offsets separately so embedded newlines and model matches spanning
+// multiple fields cannot corrupt the structure of the serialized document.
+#[derive(Default)]
+pub struct Segments {
+    text: String,
+    ends: Vec<usize>,
+}
+impl Segments {
+    pub fn push(&mut self, value: &str) {
+        self.text.push_str(value);
+        self.ends.push(self.text.len());
+        self.text.push('\n');
+    }
+    pub async fn mask_segments(
+        &self,
+        max: usize,
+        regions: &[Region],
+        model: &impl SpanExtractor,
+        mut progress: impl FnMut(usize, usize),
+    ) -> Result<(Vec<String>, Counts), ExtractError> {
+        let chunks = crate::text::chunk_ends(&self.text, max);
+        progress(0, chunks.len());
+        let mut done = 0;
+        let mut spans = matches(&self.text, &chunks, regions, model, || {
+            done += 1;
+            progress(done, chunks.len());
+        })
+        .await?;
+        spans.sort_unstable_by_key(|s| s.start);
+        let mut registry = EntityRegistry::default();
+        let mut output = Vec::with_capacity(self.ends.len());
+        let mut start = 0;
+        let mut first = 0;
+        for &end in &self.ends {
+            while first < spans.len() && spans[first].end <= start {
+                first += 1
+            }
+            let local = spans[first..]
+                .iter()
+                .take_while(|s| s.start < end)
+                .filter(|s| s.end > start && end > start)
+                .map(|s| Span {
+                    start: s.start.saturating_sub(start),
+                    end: s.end.min(end) - start,
+                    ..*s
+                })
+                .collect();
+            output.push(render_segment(&self.text[start..end], local, &mut registry));
+            start = end + 1;
+        }
+        Ok((output, registry.counts))
+    }
 }
 
 #[cfg(test)]

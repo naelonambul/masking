@@ -1,7 +1,8 @@
 use crate::{
     config::Config,
     detector::Region,
-    jobs::{Info, Jobs},
+    format::{TextEncoding, detect, plain},
+    jobs::{Info, Jobs, Upload},
     text,
 };
 use axum::{
@@ -74,6 +75,8 @@ async fn health(State(app): State<App>) -> Json<Value> {
     let c = &app.config;
     Json(json!({
         "status":"ok",
+        "supported_formats":["txt","md","csv","tsv","json","xml","yaml","docx","hwpx","odt"],
+        "supported_encodings":["auto","utf-8","cp949","shift_jis","gb18030","windows-1252","windows-1256"],
         "llm_base_url":c.llm_base_url,
         "llm_model":c.llm_model,
         "auth_enabled":c.access_token.is_some(),
@@ -94,11 +97,15 @@ async fn upload(
     let limit = app.config.max_upload_bytes;
     let mut file = None;
     let mut regions = None;
+    let mut encoding = None;
     while let Some(mut field) = multipart.next_field().await.map_err(multipart_error)? {
         let (field_limit, message) = match field.name() {
             Some("file") if file.is_none() => (limit, "File too large"),
             Some("regions") if regions.is_none() => (1024, "Regions field too large"),
-            Some("file" | "regions") => return Err((StatusCode::BAD_REQUEST, "Duplicate field")),
+            Some("encoding") if encoding.is_none() => (1024, "Encoding field too large"),
+            Some("file" | "regions" | "encoding") => {
+                return Err((StatusCode::BAD_REQUEST, "Duplicate field"));
+            }
             _ => continue,
         };
         let mut bytes = Vec::new();
@@ -108,7 +115,11 @@ async fn upload(
             }
             bytes.extend_from_slice(&chunk);
         }
-        if field.name() == Some("regions") {
+        if field.name() == Some("encoding") {
+            let bad = (StatusCode::BAD_REQUEST, "Unsupported encoding");
+            let value = std::str::from_utf8(&bytes).map_err(|_| bad)?;
+            encoding = Some(TextEncoding::parse(value).map_err(|_| bad)?);
+        } else if field.name() == Some("regions") {
             let value = std::str::from_utf8(&bytes)
                 .map_err(|_| (StatusCode::BAD_REQUEST, "Unsupported region code"))?
                 .trim();
@@ -122,25 +133,39 @@ async fn upload(
         }
     }
     let (bytes, filename) = file.ok_or((StatusCode::BAD_REQUEST, "Missing file"))?;
-    let (text, encoding) = text::decode(&bytes, limit).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            "Expected non-empty UTF-8 or CP949 text",
-        )
-    })?;
-    let ends = text::chunk_ends(&text, app.config.chunk_max_chars);
+    let regions = regions.unwrap_or_else(|| app.config.default_regions.clone());
+    let upload = match detect::classify(&bytes, &filename)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Unsupported or mismatched format"))?
+    {
+        detect::Input::Text(format) => {
+            let (text, encoding) =
+                plain::decode(&bytes, encoding.flatten(), &regions).map_err(|e| match e {
+                    crate::format::FormatError::AmbiguousEncoding => (
+                        StatusCode::BAD_REQUEST,
+                        "Ambiguous encoding, specify encoding",
+                    ),
+                    _ => (StatusCode::BAD_REQUEST, "Invalid or empty text"),
+                })?;
+            let ends = match format {
+                crate::format::DocumentFormat::Xml | crate::format::DocumentFormat::Json => {
+                    Vec::new()
+                }
+                _ => text::chunk_ends(&text, app.config.chunk_max_chars),
+            };
+            Upload::Text {
+                format,
+                text,
+                ends,
+                encoding,
+            }
+        }
+        detect::Input::Package(hint) => Upload::Package { bytes, hint },
+    };
     let admission = app
         .jobs
         .reserve()
         .ok_or((StatusCode::TOO_MANY_REQUESTS, "Job queue full"))?;
-    let info = app.jobs.enqueue(
-        admission,
-        text,
-        ends,
-        encoding,
-        &filename,
-        regions.unwrap_or_else(|| app.config.default_regions.clone()),
-    );
+    let info = app.jobs.enqueue(admission, upload, regions);
     Ok((StatusCode::ACCEPTED, Json(info)))
 }
 

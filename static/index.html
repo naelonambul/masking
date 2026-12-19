@@ -288,6 +288,26 @@
     .country-pill input {
       margin: 0;
     }
+    .encoding-row {
+      margin-top: 12px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 0.86rem;
+    }
+    .encoding-row label {
+      font-weight: 600;
+      color: var(--text);
+    }
+    .encoding-row select {
+      padding: 6px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 0.84rem;
+    }
     .chip {
       padding: 4px 10px;
       border-radius: 8px;
@@ -362,10 +382,10 @@
     </section>
 
     <section class="card">
-      <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Choose text file">
-        <input type="file" id="file-input" accept=".txt,.md,.csv,.tsv,.json,.yaml,.yml,.xml,.log,.html,.htm,.sql,.py,.rs,.js,.ts,.go,.java,.c,.cpp,.h,.ini,.toml,.conf,text/*">
-        <p class="drop-title" data-i18n="dropTitle">Drop a text document here, or click to select</p>
-        <p class="drop-hint" data-i18n="dropHint">Supports UTF-8 and Korean CP949/EUC-KR text files (.txt, .md, .csv, .json, .log, etc.)</p>
+      <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Choose document">
+        <input type="file" id="file-input" accept=".txt,.md,.csv,.tsv,.json,.yaml,.yml,.xml,.log,.docx,.hwpx,.odt,.ini,.toml,.sql,.py,.rs,.js,.ts,.go,.java,.c,.cpp,.h,.conf,text/*,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.oasis.opendocument.text">
+        <p class="drop-title" data-i18n="dropTitle">Drop a document here, or click to select</p>
+        <p class="drop-hint" data-i18n="dropHint">Supports text/data (.txt, .md, .csv, .json, .xml) and word-processing documents (.docx, .hwpx, .odt → .md)</p>
       </div>
       <div class="selected-file" id="selected-file">
         <span id="selected-name"></span>
@@ -374,6 +394,18 @@
       <div class="country-row" id="country-row">
         <span class="label" data-i18n="regionModulesLabel">Economic-Zone Rules</span>
         <div class="country-list" id="country-list"></div>
+      </div>
+      <div class="encoding-row">
+        <label for="encoding-select" data-i18n="encodingSelectLabel">Text Encoding</label>
+        <select id="encoding-select">
+          <option value="auto" data-i18n="encodingAuto">Auto (UTF-8 / Regional)</option>
+          <option value="utf-8">UTF-8</option>
+          <option value="cp949">CP949 / EUC-KR (KR)</option>
+          <option value="shift_jis">Shift_JIS / CP932 (JP)</option>
+          <option value="gb18030">GB18030 / GBK (CN)</option>
+          <option value="windows-1252">Windows-1252 (EU / Americas)</option>
+          <option value="windows-1256">Windows-1256 (Arabic / GCC)</option>
+        </select>
       </div>
       <div class="actions">
         <button type="button" class="btn primary" id="mask-btn" disabled data-i18n="maskBtn">Mask File</button>
@@ -392,6 +424,7 @@
       </div>
       <div class="meta-grid">
         <span id="job-progress-text"></span>
+        <span id="job-format-text"></span>
         <span id="job-encoding-text"></span>
         <span id="job-countries-text"></span>
       </div>
@@ -424,11 +457,15 @@
         refresh: "Refresh",
         accessTokenLabel: "Access Token",
         accessTokenPlaceholder: "Enter server access token",
-        dropTitle: "Drop a text document here, or click to select",
-        dropHint: "Supports UTF-8 and Korean CP949/EUC-KR text files (.txt, .md, .csv, .json, .log, etc.)",
+        dropTitle: "Drop a document here, or click to select",
+        dropHint: "Supports text/data (.txt, .md, .csv, .json, .xml) and word-processing documents (.docx, .hwpx, .odt → .md)",
+        encodingSelectLabel: "Text Encoding",
+        encodingAuto: "Auto (UTF-8 / Regional)",
         regionModulesLabel: "Economic-Zone Rules",
         globalAlwaysOn: "GLOBAL (Email, Card)",
         regionsLabel: (list) => `Rules: ${list.length ? ["GLOBAL", ...list].join(", ") : "GLOBAL"}`,
+        formatLabel: (inFmt, outFmt) => inFmt ? `Format: ${inFmt.toUpperCase()} → ${(outFmt || inFmt).toUpperCase()}` : "",
+        stageExtracting: "Extracting",
         regionNames: {
           KR: "KR (Korea)",
           US: "US (United States)",
@@ -512,11 +549,15 @@
         refresh: "새로고침",
         accessTokenLabel: "액세스 토큰",
         accessTokenPlaceholder: "서버 액세스 토큰 입력",
-        dropTitle: "텍스트 문서를 여기에 끌어다 놓거나 클릭해 선택하세요",
-        dropHint: "UTF-8 및 한국어 CP949/EUC-KR 텍스트 파일 지원 (.txt, .md, .csv, .json, .log 등)",
+        dropTitle: "문서를 여기에 끌어다 놓거나 클릭해 선택하세요",
+        dropHint: "텍스트/데이터(.txt, .md, .csv, .json, .xml) 및 문서 컨테이너(.docx, .hwpx, .odt → .md) 지원",
+        encodingSelectLabel: "텍스트 인코딩",
+        encodingAuto: "자동 감지 (UTF-8 / 경제권 레거시)",
         regionModulesLabel: "경제권별 정형 규칙",
         globalAlwaysOn: "GLOBAL (이메일·카드)",
         regionsLabel: (list) => `적용 규칙: ${list.length ? ["GLOBAL", ...list].join(", ") : "GLOBAL"}`,
+        formatLabel: (inFmt, outFmt) => inFmt ? `포맷: ${inFmt.toUpperCase()} → ${(outFmt || inFmt).toUpperCase()}` : "",
+        stageExtracting: "문서 추출 중",
         regionNames: {
           KR: "KR (한국)",
           US: "US (미국)",
@@ -797,16 +838,18 @@
         badge.textContent = t("statusFailed");
       } else if (job.status === "running") {
         badge.className = "badge warn";
-        badge.textContent = t("statusRunning");
+        badge.textContent = job.stage === "extracting" ? t("stageExtracting") : t("statusRunning");
       } else {
         badge.className = "badge warn";
         badge.textContent = t("statusQueued");
       }
 
-      const pct = job.total_chunks > 0 ? Math.round((job.completed_chunks / job.total_chunks) * 100) : 0;
+      const totalChunks = typeof job.total_chunks === "number" ? job.total_chunks : 0;
+      const pct = totalChunks > 0 ? Math.round((job.completed_chunks / totalChunks) * 100) : 0;
       $("progress-fill").style.width = `${job.status === "completed" ? 100 : pct}%`;
-      $("job-progress-text").textContent = t("chunksLabel")(job.completed_chunks, job.total_chunks);
-      $("job-encoding-text").textContent = t("encodingLabel")(job.detected_encoding);
+      $("job-progress-text").textContent = totalChunks > 0 ? t("chunksLabel")(job.completed_chunks, totalChunks) : (job.stage === "extracting" ? t("stageExtracting") : "");
+      $("job-format-text").textContent = t("formatLabel")(job.input_format, job.output_format);
+      $("job-encoding-text").textContent = job.detected_encoding ? t("encodingLabel")(job.detected_encoding) : "";
       $("job-countries-text").textContent = t("regionsLabel")(Array.isArray(job.regions) ? job.regions : []);
 
       const chips = $("category-chips");
@@ -896,6 +939,7 @@
 
       const form = new FormData();
       form.append("regions", Array.from(selectedRegions).join(","));
+      form.append("encoding", $("encoding-select").value);
       form.append("file", selectedFile);
 
       try {

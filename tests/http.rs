@@ -92,8 +92,8 @@ impl TestApp {
             llm_base_url: format!("{}/v1", serve(mock).await),
             llm_api_key: Some("mock-secret".into()),
             access_token: auth.then(|| "private-token".into()),
-            chunk_max_chars: 19,
-            max_upload_bytes: 128,
+            chunk_max_chars: if mode == "formats" { 1024 } else { 19 },
+            max_upload_bytes: if mode == "formats" { 64 * 1024 } else { 128 },
             max_concurrent_jobs: 1,
             job_ttl_secs: 1,
             ..defaults
@@ -555,4 +555,379 @@ async fn log_safety() {
     for secret in ["홍길동", "010-1234-5678", "서울회사", "mock-secret"] {
         assert!(!logs.contains(secret))
     }
+}
+
+#[tokio::test]
+async fn health_advertises_formats_and_encodings() {
+    let app = TestApp::start("formats", false).await;
+    let health = app
+        .client
+        .get(format!("{}/health", app.base))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        health["supported_formats"],
+        json!([
+            "txt", "md", "csv", "tsv", "json", "xml", "yaml", "docx", "hwpx", "odt"
+        ])
+    );
+    assert_eq!(
+        health["supported_encodings"],
+        json!([
+            "auto",
+            "utf-8",
+            "cp949",
+            "shift_jis",
+            "gb18030",
+            "windows-1252",
+            "windows-1256"
+        ])
+    );
+}
+
+fn document(ext: &str, bytes: Vec<u8>) -> Form {
+    Form::new().part(
+        "file",
+        Part::bytes(bytes).file_name(format!("private.{ext}")),
+    )
+}
+
+impl TestApp {
+    async fn post_document(&self, form: Form) -> Response {
+        self.client
+            .post(format!("{}/api/mask", self.base))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn queue_document(&self, form: Form, input: &str, output: &str) -> (String, Value) {
+        let response = self.post_document(form).await;
+        assert_eq!(response.status(), 202);
+        let info = response.json::<Value>().await.unwrap();
+        assert_eq!(info["status"], "queued");
+        assert_eq!(info["stage"], "queued");
+        assert_eq!(info["input_format"], input);
+        assert_eq!(info["output_format"], output);
+        let id = info["job_id"].as_str().unwrap();
+        (format!("{}/api/jobs/{id}", self.base), info)
+    }
+
+    async fn masked_document(&self, form: Form, input: &str, output: &str) -> (Value, String) {
+        let (url, queued) = self.queue_document(form, input, output).await;
+        let info = self.poll(&url).await;
+        assert_eq!(info["status"], "completed", "{info}");
+        assert_eq!(info["stage"], "completed");
+        assert_eq!(info["input_format"], input);
+        assert_eq!(info["output_format"], output);
+        assert_eq!(info["completed_chunks"], info["total_chunks"]);
+        let id = queued["job_id"].as_str().unwrap();
+        let name = format!("masked-{}.{output}", &id[..8]);
+        assert_eq!(info["output_filename"], name);
+        let response = self
+            .client
+            .get(format!("{url}/download"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.headers()["content-disposition"],
+            format!("attachment; filename=\"{name}\"; filename*=UTF-8''{name}")
+        );
+        (queued, response.text().await.unwrap())
+    }
+}
+
+fn package(parts: &[(&str, &str)]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for &(name, content) in parts {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(content.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[tokio::test]
+async fn office_documents_download_as_masked_markdown() {
+    let app = TestApp::start("formats", false).await;
+    for (ext, bytes) in [
+        (
+            "docx",
+            package(&[
+                (
+                    "[Content_Types].xml",
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+                ),
+                (
+                    "word/document.xml",
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+                <w:p><w:r><w:t>Report 홍</w:t></w:r><w:r><w:t>길동</w:t></w:r><w:del><w:r><w:delText>CANARY</w:delText></w:r></w:del></w:p>
+                <w:tbl><w:tr><w:tc><w:p><w:r><w:t>홍길동 010-1234-5678</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+            </w:body></w:document>"#,
+                ),
+                ("word/comments.xml", "<comments>CANARY</comments>"),
+                ("docProps/core.xml", "<author>CANARY</author>"),
+            ]),
+        ),
+        (
+            "hwpx",
+            package(&[
+                ("mimetype", "application/hwp+zip"),
+                (
+                    "Contents/content.hpf",
+                    "<package><metadata>CANARY</metadata></package>",
+                ),
+                (
+                    "Contents/section0.xml",
+                    r#"<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">
+                <hp:p><hp:run><hp:t>Report 홍길동</hp:t></hp:run></hp:p>
+                <hp:p><hp:run><hp:tbl><hp:tr><hp:tc><hp:subList><hp:p><hp:run><hp:t>홍길동 010-1234-5678</hp:t></hp:run></hp:p></hp:subList></hp:tc></hp:tr></hp:tbl></hp:run></hp:p>
+            </hs:sec>"#,
+                ),
+            ]),
+        ),
+        (
+            "odt",
+            package(&[
+                ("mimetype", "application/vnd.oasis.opendocument.text"),
+                (
+                    "content.xml",
+                    r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+                <office:body><office:text><text:h text:outline-level="1">Report 홍길동</text:h>
+                <text:p><office:annotation><text:p>CANARY</text:p></office:annotation></text:p>
+                <table:table><table:table-row><table:table-cell><text:p>홍길동 010-1234-5678</text:p></table:table-cell></table:table-row></table:table>
+                </office:text></office:body></office:document-content>"#,
+                ),
+                ("meta.xml", "<meta>CANARY</meta>"),
+            ]),
+        ),
+    ] {
+        let (_, text) = app.masked_document(document(ext, bytes), ext, "md").await;
+        assert!(text.contains("Report"), "{ext}");
+        assert_eq!(text.matches("[PERSON_1]").count(), 2, "{ext}");
+        assert!(text.contains("[PHONE_1]"), "{ext}");
+        for hidden in ["홍", "길동", "010-1234-5678", "CANARY"] {
+            assert!(!text.contains(hidden), "{ext}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_package_fails_after_admission_without_exposing_content() {
+    let app = TestApp::start("formats", false).await;
+    for bytes in [
+        b"PK\x03\x04CANARY".to_vec(),
+        package(&[("private.xml", "<p>CANARY</p>")]),
+    ] {
+        let (url, _) = app
+            .queue_document(document("docx", bytes), "docx", "md")
+            .await;
+        let info = app.poll(&url).await;
+        assert_eq!(info["status"], "failed");
+        assert_eq!(info["stage"], "failed");
+        assert!(info["error"].is_string());
+        assert!(!info.to_string().contains("CANARY"));
+        assert!(!info.to_string().contains("private"));
+        for path in ["preview", "download"] {
+            let response = app
+                .client
+                .get(format!("{url}/{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 409);
+            assert!(response.bytes().await.unwrap().is_empty());
+        }
+    }
+    assert_eq!(app.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn explicit_encoding_and_unknown_encoding() {
+    let app = TestApp::start("formats", false).await;
+    let bad = document("txt", b"hello".to_vec()).text("encoding", "unknown");
+    assert_eq!(app.post_document(bad).await.status(), 400);
+    assert_eq!(app.calls.load(Ordering::SeqCst), 0);
+    let form = document("txt", b"caf\xe9 a@example.com".to_vec()).text("encoding", "Windows-1252");
+    let (queued, text) = app.masked_document(form, "txt", "txt").await;
+    assert_eq!(queued["detected_encoding"], "windows-1252");
+    assert_eq!(queued["total_chunks"], 1);
+    assert_eq!(text, "café [EMAIL_1]");
+}
+
+#[tokio::test]
+async fn json_batches_leaf_values_and_quotes_masked_numbers() {
+    let app = TestApp::start("formats", false).await;
+    let data = json!({"card":4111111111111111_u64,"count":42,"names":["홍길동","홍길동"],"note":"\"서울회사\"\n","active":true,"other":null});
+    let (_, text) = app
+        .masked_document(
+            document("json", data.to_string().into_bytes()),
+            "json",
+            "json",
+        )
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({
+            "card":"[CARD_1]","count":42,"names":["[PERSON_1]","[PERSON_1]"],
+            "note":"\"[ORG_1]\"\n","active":true,"other":null
+        })
+    );
+    assert_eq!(app.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn xml_batches_attributes_and_text() {
+    let app = TestApp::start("formats", false).await;
+    let xml = r#"<root owner="홍길동"><name>홍길동</name><org>서울회사</org></root>"#;
+    let (_, text) = app
+        .masked_document(document("xml", xml.as_bytes().to_vec()), "xml", "xml")
+        .await;
+    assert!(text.contains(r#"owner="[PERSON_1]""#));
+    assert!(text.contains("<name>[PERSON_1]</name>"));
+    assert!(text.contains("<org>[ORG_1]</org>"));
+    assert_eq!(app.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn delimited_files_batch_cells_and_preserve_quoted_newlines() {
+    for (ext, sep) in [("csv", ','), ("tsv", '\t')] {
+        let app = TestApp::start("formats", false).await;
+        let data = format!("홍길동{sep}\"서울회사{sep}HQ\nFloor 2\"\n홍길동{sep}a@example.com\n");
+        let (_, text) = app
+            .masked_document(document(ext, data.into_bytes()), ext, ext)
+            .await;
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .delimiter(sep as u8)
+            .from_reader(text.as_bytes());
+        let rows = reader
+            .deserialize::<(String, String)>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("[PERSON_1]".to_owned(), format!("[ORG_1]{sep}HQ\nFloor 2")),
+                ("[PERSON_1]".to_owned(), "[EMAIL_1]".to_owned())
+            ]
+        );
+        assert_eq!(app.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn default_kr_decodes_cp949_and_checks_encoding_override() {
+    let app = TestApp::start("formats", false).await;
+    let (bytes, _, errors) = encoding_rs::EUC_KR.encode("한글 홍길동");
+    assert!(!errors);
+    let form = || document("txt", bytes.to_vec());
+    let (queued, text) = app.masked_document(form(), "txt", "txt").await;
+    assert_eq!(queued["detected_encoding"], "euc-kr");
+    assert_eq!(text, "한글 [PERSON_1]");
+    for bad in [
+        form().text("regions", "US"),
+        form().text("encoding", "utf-8"),
+        form().text("encoding", "auto").text("encoding", "cp949"),
+    ] {
+        assert_eq!(app.post_document(bad).await.status(), 400);
+    }
+}
+
+#[tokio::test]
+async fn zip_structure_without_extension_and_conflicting_hint() {
+    let app = TestApp::start("formats", false).await;
+    let bytes = package(&[
+        ("mimetype", "application/hwp+zip"),
+        (
+            "Contents/section0.xml",
+            "<sec><p><run><t>123-45-6789 DE89370400440532013000</t></run></p></sec>",
+        ),
+    ]);
+    let (url, _) = app
+        .queue_document(document("odt", bytes.clone()), "odt", "md")
+        .await;
+    assert_eq!(app.poll(&url).await["stage"], "failed");
+    assert_eq!(app.calls.load(Ordering::SeqCst), 0);
+    let form = document("txt", bytes).text("regions", "US,EU");
+    let info = app.post_document(form).await.json::<Value>().await.unwrap();
+    let url = format!("{}/api/jobs/{}", app.base, info["job_id"].as_str().unwrap());
+    let done = app.poll(&url).await;
+    assert_eq!(done["input_format"], "hwpx");
+    assert_eq!(done["stage"], "completed");
+    assert_eq!(done["output_format"], "md");
+    assert_eq!(
+        app.client
+            .get(format!("{url}/download"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "[SSN_1] [IBAN_1]"
+    );
+}
+
+#[tokio::test]
+async fn packages_wait_for_worker_and_structured_batches_share_ids() {
+    let app = TestApp::start("slow", false).await;
+    let data = r#"["홍길동","a@example.com","b@example.com","홍길동","a@example.com"]"#;
+    let (url, _) = app
+        .queue_document(document("json", data.as_bytes().to_vec()), "json", "json")
+        .await;
+    timeout(Duration::from_secs(2), async {
+        while app.calls.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (next, _) = app
+        .queue_document(document("docx", b"PK\x03\x04bad".to_vec()), "docx", "md")
+        .await;
+    for (job, stage) in [(&url, "masking"), (&next, "queued")] {
+        let info = app
+            .client
+            .get(job)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(info["stage"], stage);
+    }
+    let done = app.poll(&url).await;
+    assert!(done["total_chunks"].as_u64().unwrap() > 1);
+    assert_eq!(done["total_chunks"], done["completed_chunks"]);
+    let result = app
+        .client
+        .get(format!("{url}/download"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        json!([
+            "[PERSON_1]",
+            "[EMAIL_1]",
+            "[EMAIL_2]",
+            "[PERSON_1]",
+            "[EMAIL_1]"
+        ])
+    );
+    assert_eq!(app.poll(&next).await["stage"], "failed");
 }

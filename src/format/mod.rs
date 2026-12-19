@@ -1,0 +1,111 @@
+pub(crate) mod detect;
+mod hwpx;
+mod limits;
+mod odf;
+mod ooxml;
+mod package;
+pub(crate) mod plain;
+pub(crate) mod structured;
+mod xml;
+
+use serde::Serialize;
+use thiserror::Error;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DocumentFormat {
+    #[serde(rename = "txt")]
+    PlainText,
+    #[serde(rename = "md")]
+    Markdown,
+    Csv,
+    Tsv,
+    Json,
+    Xml,
+    Yaml,
+    Docx,
+    Hwpx,
+    Odt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFormat {
+    #[serde(rename = "txt")]
+    PlainText,
+    #[serde(rename = "md")]
+    Markdown,
+    Csv,
+    Tsv,
+    Json,
+    Xml,
+    Yaml,
+}
+
+impl DocumentFormat {
+    pub fn output(self) -> OutputFormat {
+        match self {
+            Self::PlainText => OutputFormat::PlainText,
+            Self::Markdown | Self::Docx | Self::Hwpx | Self::Odt => OutputFormat::Markdown,
+            Self::Csv => OutputFormat::Csv,
+            Self::Tsv => OutputFormat::Tsv,
+            Self::Json => OutputFormat::Json,
+            Self::Xml => OutputFormat::Xml,
+            Self::Yaml => OutputFormat::Yaml,
+        }
+    }
+}
+impl OutputFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::PlainText => "txt",
+            Self::Markdown => "md",
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Json => "json",
+            Self::Xml => "xml",
+            Self::Yaml => "yaml",
+        }
+    }
+    pub(crate) fn filename(self, id: uuid::Uuid) -> String {
+        format!(
+            "masked-{}.{}",
+            &id.simple().to_string()[..8],
+            self.extension()
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextEncoding {
+    Utf8,
+    Cp949,
+    ShiftJis,
+    Gb18030,
+    Windows1252,
+    Windows1256,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum FormatError {
+    #[error("Unsupported document format")]
+    UnsupportedFormat,
+    #[error("Document format mismatch")]
+    FormatMismatch,
+    #[error("Ambiguous text encoding")]
+    AmbiguousEncoding,
+    #[error("Invalid text encoding")]
+    InvalidEncoding,
+    #[error("Encrypted document")]
+    EncryptedDocument,
+    #[error("Document limit exceeded")]
+    ArchiveLimitExceeded,
+    #[error("Unsafe or invalid XML")]
+    UnsafeXml,
+    #[error("Unsupported document content")]
+    UnsupportedContent,
+    #[error("Incomplete document extraction")]
+    IncompleteExtraction,
+    #[error("Invalid document output")]
+    InvalidOutput,
+}
