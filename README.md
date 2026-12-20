@@ -25,7 +25,9 @@ cargo run
 
 Open `http://127.0.0.1:8080` in your browser. If your local LLM runs on another machine on your LAN, forward it over SSH (for example `ssh -N -L 127.0.0.1:18081:127.0.0.1:8081 <host>`) and point `LLM_BASE_URL` at `http://127.0.0.1:18081/v1`.
 
-### 2. OpenAI Responses API (explicit remote opt-in)
+### 2. OpenAI Responses API (testing / synthetic data only, explicit remote opt-in)
+
+> **Test only**: Do not send real sensitive documents to a remote API; use synthetic test fixtures only.
 
 ```sh
 ALLOW_REMOTE_LLM=true \
