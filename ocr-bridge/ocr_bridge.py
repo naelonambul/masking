@@ -15,7 +15,7 @@ os.environ.setdefault("PADDLE_PDX_CACHE_HOME", cache)
 
 import numpy as np
 import pypdfium2 as pdfium
-from PIL import Image
+from PIL import Image, ImageOps
 from paddleocr import PaddleOCRVL
 
 FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}
@@ -30,6 +30,8 @@ class Rejected(Exception):
 
 
 def predict(image):
+    image = ImageOps.exif_transpose(image)
+    image.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
     bgr = np.asarray(image.convert("RGB"))[:, :, ::-1].copy()
     try:
         result, = pipeline.predict(bgr)
@@ -125,11 +127,18 @@ if __name__ == "__main__":
     service = container_net and re.fullmatch(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", name)
     if not service and not ip_address(name).is_loopback:
         raise ValueError("Loopback or enabled container service required")
+    layout_device = os.getenv("OCR_LAYOUT_DEVICE", "cpu").strip().lower()
+    if layout_device == "gpu":
+        layout_device = "gpu:0"
+    if layout_device != "cpu" and not re.fullmatch(r"gpu:[0-9]+", layout_device):
+        raise ValueError("OCR_LAYOUT_DEVICE must be cpu or gpu[:index]")
     os.environ["NO_PROXY"] = os.environ["no_proxy"] = "*"
     logging.disable(logging.CRITICAL)
     pipeline = PaddleOCRVL(
         pipeline_version="v1.8", vl_rec_backend="llama-cpp-server",
         vl_rec_server_url=url,
         vl_rec_api_model_name=os.getenv("OCR_VL_MODEL", "PaddleOCR-VL-1.8"),
+        vl_rec_max_concurrency=1,
+        device=layout_device,
     )
     HTTPServer((host, port), Handler).serve_forever()

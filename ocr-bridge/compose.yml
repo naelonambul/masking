@@ -5,7 +5,7 @@ services:
       --model /models/PaddleOCR-VL-1.8-GGUF.gguf
       --mmproj /models/PaddleOCR-VL-1.8-GGUF-mmproj.gguf
       --alias PaddleOCR-VL-1.8 --n-gpu-layers 99
-      --host 0.0.0.0 --port 8082 --ctx-size 16384 --parallel 1
+      --host 0.0.0.0 --port 8082 --ctx-size 8192 --parallel 1
     volumes:
       - ${OCR_MODELS_DIR:-./models}:/models:ro
     deploy: &gpu
@@ -22,6 +22,7 @@ services:
       - "127.0.0.1:8083:8083"
     environment:
       OCR_VL_SERVER_URL: http://llama-ocr:8082/v1
+      OCR_LAYOUT_DEVICE: ${OCR_LAYOUT_DEVICE:-cpu}
     volumes:
       - paddlex-cache:/cache/paddlex
     depends_on: [llama-ocr]
