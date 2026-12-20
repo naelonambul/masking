@@ -36,6 +36,19 @@ LLM_API_KEY="$OPENAI_API_KEY" \
 cargo run
 ```
 
+### 3. Docker Compose (server only or with local GPU OCR)
+
+```sh
+# Server only (publishes 127.0.0.1:8080; connects to host LLM on host.docker.internal)
+docker compose up --build -d
+
+# Full stack with internal GPU OCR bridge (PaddleOCR-VL-1.8-GGUF)
+OCR_ENABLED=true OCR_MODELS_DIR=/path/to/PaddleOCR-VL-1.8-GGUF docker compose --profile ocr up --build -d
+
+# Or run ocr-bridge standalone (native Python or ocr-bridge/compose.yml)
+python ocr-bridge/ocr_bridge.py
+```
+
 ## Configuration
 
 | Variable | Default | Description |
@@ -44,6 +57,7 @@ cargo run
 | `MASKING_ACCESS_TOKEN` | *(unset)* | Optional bearer / `X-Access-Token` secret required on `/api/*` |
 | `LLM_BASE_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible base URL (loopback-only unless `ALLOW_REMOTE_LLM=true`) |
 | `ALLOW_REMOTE_LLM` | `false` | Explicitly opt in to non-loopback `LLM_BASE_URL` hosts |
+| `ALLOW_CONTAINER_NET` | `false` | Opt in to Docker single-label service DNS and `host.docker.internal` for `LLM_BASE_URL`/`OCR_BASE_URL` |
 | `LLM_MODEL` | `qwen2.5:14b` | Model identifier |
 | `LLM_API_MODE` | `chat` | Wire mode: `chat` (`/chat/completions`) or `responses` (`/responses`) |
 | `LLM_API_KEY` | *(unset)* | Optional API key for the LLM endpoint |
@@ -53,10 +67,13 @@ cargo run
 | `MASKING_REGIONS` | `KR` | Comma-separated default economic-zone modules (`KR`, `US`, `JP`, `CN`, `EU`, `UK`, `SEA`, `GCC`, `IN`, `CA`, `AU`, `LATAM`, or `none`; overridable per upload) |
 | `JOB_TTL_SECS` | `1800` | Ephemeral in-memory retention of completed masked output |
 | `MAX_CONCURRENT_JOBS` | `2` | Maximum concurrent masking jobs |
+| `OCR_ENABLED` | `false` | Opt-in local OCR for `.png`/`.jpg`/`.webp` and scanned PDFs (≤ 20 pages, no attachments); requires loopback `OCR_BASE_URL` and `LLM_BASE_URL` |
+| `OCR_BASE_URL` | `http://127.0.0.1:8083` | Loopback URL for `ocr-bridge/` |
+| `OCR_TIMEOUT_SECS` | `600` | Timeout in seconds for local OCR bridge requests |
 
 ## Verification summary
 
-- **Automated tests**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (**97 tests**: 73 unit + 24 HTTP/subprocess integration), `scripts/policy.py`, `scripts/comment_ratchet.py`, and `scripts/tests` (66 tests) all pass.
+- **Automated tests**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (**107 tests**: 80 unit + 27 HTTP/subprocess integration), `scripts/policy.py`, `scripts/comment_ratchet.py`, and `scripts/tests` (66 tests) all pass.
 - **Live local LLM verification**: Verified end-to-end across all **12 economic zones** using `llama.cpp` (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL` + `DFlash-2` on an RTX 3090 24 GiB workstation over loopback SSH tunnel): **12/12 passed with 0 PII leaks** (`1.81s–4.13s` per document).
 - **Live Responses API verification**: Verified end-to-end with `LLM_API_MODE=responses` (`gpt-6-luna` on `https://api.openai.com/v1`, `2s`, 0 PII leaks).
 

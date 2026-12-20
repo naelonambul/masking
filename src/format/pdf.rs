@@ -108,9 +108,9 @@ fn append(out: &mut String, text: &str, limit: usize) -> Result<(), FormatError>
     Ok(())
 }
 
-fn unsupported_object(obj: &Object) -> bool {
+fn unsupported_object(obj: &Object, ocr: bool) -> bool {
     let dict = match obj {
-        Object::Array(items) => return items.iter().any(unsupported_object),
+        Object::Array(items) => return items.iter().any(|v| unsupported_object(v, ocr)),
         Object::Dictionary(dict) => dict,
         Object::Stream(stream) => &stream.dict,
         Object::Name(name) => return name == b"JavaScript" || name == b"JS",
@@ -119,12 +119,13 @@ fn unsupported_object(obj: &Object) -> bool {
     dict.get(b"Subtype")
         .and_then(Object::as_name)
         .is_ok_and(|s| s == b"FileAttachment")
+        || (ocr && (dict.has(b"EF") || dict.has(b"AF") || dict.has(b"EmbeddedFiles")))
         || dict.has(b"JS")
         || dict.has(b"JavaScript")
-        || dict.iter().any(|(_, value)| unsupported_object(value))
+        || dict.iter().any(|(_, value)| unsupported_object(value, ocr))
 }
 
-fn has_image(doc: &Document, page: ObjectId) -> lopdf::Result<bool> {
+fn has_image(doc: &Document, page: ObjectId, budget: &mut ExtractBudget) -> lopdf::Result<bool> {
     let mut node = doc.get_dictionary(page)?;
     let mut visited = HashSet::new();
     while !node.has(b"Resources") && node.has(b"Parent") {
@@ -134,29 +135,40 @@ fn has_image(doc: &Document, page: ObjectId) -> lopdf::Result<bool> {
         }
         node = doc.get_dictionary(parent)?;
     }
-    let mut pending = vec![node];
+    let mut pending = vec![(node, doc.get_and_decode_page_content(page)?)];
     let mut seen = HashSet::new();
-    while let Some(owner) = pending.pop() {
-        if !owner.has(b"Resources") {
-            continue;
-        }
-        let resources = owner.get_deref(b"Resources", doc)?.as_dict()?;
-        if !resources.has(b"XObject") {
-            continue;
-        }
-        for (_, value) in resources.get_deref(b"XObject", doc)?.as_dict()? {
-            let (id, obj) = doc.dereference(value)?;
+    while let Some((owner, content)) = pending.pop() {
+        for op in content.operations {
+            if op.operator == "BI" {
+                return Ok(true);
+            }
+            if op.operator != "Do" {
+                continue;
+            }
+            let [name] = op.operands.as_slice() else {
+                return Err(lopdf::Error::Syntax("invalid Do".into()));
+            };
+            let resources = owner.get_deref(b"Resources", doc)?.as_dict()?;
+            let objects = resources.get_deref(b"XObject", doc)?.as_dict()?;
+            let (id, obj) = doc.dereference(objects.get(name.as_name()?)?)?;
             if id.is_some_and(|id| !seen.insert(id)) {
                 continue;
             }
-            let dict = match obj {
-                Object::Stream(s) => &s.dict,
-                _ => obj.as_dict()?,
-            };
-            if dict.get_deref(b"Subtype", doc)?.as_name()? == b"Image" {
-                return Ok(true);
+            let stream = obj.as_stream()?;
+            match stream.dict.get_deref(b"Subtype", doc)?.as_name()? {
+                b"Image" => return Ok(true),
+                b"Form" => {
+                    let data = decode(stream, budget)
+                        .map_err(|_| lopdf::Error::Syntax("invalid form".into()))?;
+                    let owner = if stream.dict.has(b"Resources") {
+                        &stream.dict
+                    } else {
+                        owner
+                    };
+                    pending.push((owner, lopdf::content::Content::decode(&data)?));
+                }
+                _ => {}
             }
-            pending.push(dict);
         }
     }
     Ok(false)
@@ -186,10 +198,9 @@ fn extract_in_worker(bytes: &[u8]) -> Result<String, FormatError> {
     if pages.len() > budget.max_pdf_pages {
         return Err(ArchiveLimitExceeded);
     }
-    if doc.objects.values().any(unsupported_object) {
-        return Err(UnsupportedContent);
-    }
     let mut out = String::new();
+    let page_count = pages.len();
+    let mut needs_ocr = false;
     let mut digital = false;
     for (number, id) in pages {
         // Bound page inflation before lopdf concatenates the content streams.
@@ -208,24 +219,39 @@ fn extract_in_worker(bytes: &[u8]) -> Result<String, FormatError> {
         let text = doc
             .extract_text(&[number])
             .map_err(|_| IncompleteExtraction)?;
-        if text.trim().is_empty() {
-            if has_image(&doc, id).map_err(|_| IncompleteExtraction)? {
-                return Err(OcrRequired);
-            }
+        let text = text.trim();
+        if text.is_empty() {
+            needs_ocr |= has_image(&doc, id, &mut budget).map_err(|_| IncompleteExtraction)?;
         } else {
             digital = true;
         }
         append(&mut out, &format!("# Page {number}\n\n"), limit)?;
-        for line in text.trim().lines() {
+        for line in text.lines() {
             append(&mut out, line.trim_end(), limit)?;
             append(&mut out, "\n", limit)?;
         }
         append(&mut out, "\n", limit)?;
     }
-    if !digital {
-        return Err(OcrRequired);
+    if doc
+        .objects
+        .values()
+        .any(|obj| unsupported_object(obj, needs_ocr))
+    {
+        return Err(UnsupportedContent);
     }
     let files = attachments(&doc).map_err(|_| UnsupportedContent)?;
+    if needs_ocr {
+        if !files.is_empty() {
+            return Err(UnsupportedContent);
+        }
+        if page_count > super::MAX_OCR_PAGES {
+            return Err(ArchiveLimitExceeded);
+        }
+        return Err(OcrRequired(page_count));
+    }
+    if !digital {
+        return Err(IncompleteExtraction);
+    }
     if !files.is_empty() {
         append(&mut out, "# Embedded Invoice Data\n\n", limit)?;
         for stream in files {
@@ -407,10 +433,50 @@ mod tests {
     }
 
     #[test]
-    fn scanned_mixed_and_blank_require_ocr() {
-        for pages in [&[None][..], &[Some(VISIBLE), None], &[Some("")]] {
-            assert_eq!(extract_in_worker(&pdf(pages, &[], false)), Err(OcrRequired));
+    fn ocr_requires_complete_preflight() {
+        for pages in [&[None][..], &[Some(VISIBLE), None], &[None; 20]] {
+            assert_eq!(
+                extract_in_worker(&pdf(pages, &[], false)),
+                Err(OcrRequired(pages.len()))
+            );
         }
+        assert_eq!(
+            extract_in_worker(&pdf(&[Some("")], &[], false)),
+            Err(IncompleteExtraction)
+        );
+        assert_eq!(
+            extract_in_worker(&pdf(&[None; 21], &[], false)),
+            Err(ArchiveLimitExceeded)
+        );
+        assert_eq!(
+            extract_in_worker(&pdf(&[None], &[b"<Invoice/>"], false)),
+            Err(UnsupportedContent)
+        );
+        let mut doc = Document::load_mem(&pdf(&[None, Some(VISIBLE)], &[], false)).unwrap();
+        let last = doc.get_page_contents(doc.get_pages()[&2])[0];
+        doc.get_object_mut(last)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .dict
+            .set("Filter", Object::Name(b"Unknown".to_vec()));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        assert_eq!(extract_in_worker(&bytes), Err(UnsupportedContent));
+    }
+
+    #[test]
+    fn unused_image_is_blank() {
+        let mut doc = Document::load_mem(&pdf(&[None], &[], false)).unwrap();
+        let id = doc.get_page_contents(doc.get_pages()[&1])[0];
+        doc.get_object_mut(id)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .set_plain_content(b"q Q".to_vec());
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        assert_eq!(extract_in_worker(&bytes), Err(IncompleteExtraction));
     }
 
     #[test]

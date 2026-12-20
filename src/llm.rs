@@ -1,5 +1,5 @@
 use crate::config::{Config, LlmApiMode};
-use reqwest::{Client, redirect::Policy};
+use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
@@ -145,11 +145,7 @@ pub struct OpenAiCompatibleClient {
 impl OpenAiCompatibleClient {
     pub fn new(c: &Config) -> Result<Self, reqwest::Error> {
         Ok(Self {
-            client: Client::builder()
-                .no_proxy()
-                .redirect(Policy::none())
-                .timeout(Duration::from_secs(c.llm_timeout_secs))
-                .build()?,
+            client: crate::model_client(c.llm_timeout_secs)?,
             base: c.llm_base_url.trim_end_matches('/').to_owned(),
             mode: c.llm_api_mode,
             model: c.llm_model.clone(),

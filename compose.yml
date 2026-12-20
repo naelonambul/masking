@@ -1,0 +1,48 @@
+services:
+  masking:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    environment:
+      ALLOW_CONTAINER_NET: "true"
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+      LLM_MODEL: ${LLM_MODEL:-qwen2.5:14b}
+      LLM_API_MODE: ${LLM_API_MODE:-chat}
+      MASKING_REGIONS: ${MASKING_REGIONS:-KR}
+      OCR_ENABLED: ${OCR_ENABLED:-false}
+      OCR_BASE_URL: ${OCR_BASE_URL:-http://ocr-bridge:8083}
+
+  llama-ocr:
+    profiles: ["ocr"]
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    command: >-
+      --model /models/PaddleOCR-VL-1.8-GGUF.gguf
+      --mmproj /models/PaddleOCR-VL-1.8-GGUF-mmproj.gguf
+      --alias PaddleOCR-VL-1.8 --n-gpu-layers 99
+      --host 0.0.0.0 --port 8082 --ctx-size 16384 --parallel 1
+    volumes:
+      - ${OCR_MODELS_DIR:-./ocr-bridge/models}:/models:ro
+    deploy: &gpu
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  ocr-bridge:
+    profiles: ["ocr"]
+    build: ./ocr-bridge
+    environment:
+      OCR_VL_SERVER_URL: http://llama-ocr:8082/v1
+    volumes:
+      - paddlex-cache:/cache/paddlex
+    depends_on: [llama-ocr]
+    deploy: *gpu
+
+volumes:
+  paddlex-cache:

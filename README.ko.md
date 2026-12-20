@@ -39,6 +39,19 @@ LLM_API_KEY="$OPENAI_API_KEY" \
 cargo run
 ```
 
+### 3. Docker Compose 실행 (서버 단독 또는 로컬 GPU OCR 통합)
+
+```sh
+# 마스킹 서버 단독 (127.0.0.1:8080에만 노출, 호스트 LLM은 host.docker.internal 연결)
+docker compose up --build -d
+
+# 로컬 GPU OCR 브리지까지 한 번에 실행 (PaddleOCR-VL-1.8-GGUF)
+OCR_ENABLED=true OCR_MODELS_DIR=/path/to/PaddleOCR-VL-1.8-GGUF docker compose --profile ocr up --build -d
+
+# 또는 네이티브로 OCR 브리지만 별도 실행 (ocr-bridge/compose.yml도 지원)
+python ocr-bridge/ocr_bridge.py
+```
+
 ## 환경변수 설정
 
 | 변수 | 기본값 | 설명 |
@@ -47,6 +60,7 @@ cargo run
 | `MASKING_ACCESS_TOKEN` | *(미설정)* | 설정 시 `/api/*` 요청에 Bearer 또는 `X-Access-Token` 인증 강제 |
 | `LLM_BASE_URL` | `http://127.0.0.1:11434/v1` | OpenAI 호환 API 주소 (기본 루프백 전용) |
 | `ALLOW_REMOTE_LLM` | `false` | `true` 설정 시 비루프백 `LLM_BASE_URL` 허용 |
+| `ALLOW_CONTAINER_NET` | `false` | Docker 브리지용 단일 라벨 서비스 DNS 및 `host.docker.internal` 허용 |
 | `LLM_MODEL` | `qwen2.5:14b` | 모델 식별자 |
 | `LLM_API_MODE` | `chat` | API 모드: `chat` (`/chat/completions`) 또는 `responses` (`/responses`) |
 | `LLM_API_KEY` | *(미설정)* | LLM 엔드포인트용 선택 API 키 |
@@ -56,10 +70,13 @@ cargo run
 | `MASKING_REGIONS` | `KR` | 기본 경제권 모듈 목록 (`KR`, `US`, `JP`, `CN`, `EU`, `UK`, `SEA`, `GCC`, `IN`, `CA`, `AU`, `LATAM`, `none`; 업로드별 변경 가능) |
 | `JOB_TTL_SECS` | `1800` | 완료된 마스킹 결과 메모리 보관 시간(초) |
 | `MAX_CONCURRENT_JOBS` | `2` | 최대 동시 마스킹 작업 수 |
+| `OCR_ENABLED` | `false` | `.png`/`.jpg`/`.webp` 및 스캔 PDF(최대 20페이지, 첨부 없음) 로컬 OCR 활성화 (`OCR_BASE_URL`·`LLM_BASE_URL` 모두 루프백 강제) |
+| `OCR_BASE_URL` | `http://127.0.0.1:8083` | 로컬 `ocr-bridge/` 루프백 주소 |
+| `OCR_TIMEOUT_SECS` | `600` | 로컬 OCR 브리지 요청 타임아웃(초) |
 
 ## 검증 요약
 
-- **자동화 검증**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (**97개 통과**: 단위 73개 + HTTP/서브프로세스 통합 24개), 저장소 정책 검사(`scripts/policy.py`, `scripts/comment_ratchet.py`, 66개 테스트) 모두 PASS.
+- **자동화 검증**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (**107개 통과**: 단위 80개 + HTTP/서브프로세스 통합 27개), 저장소 정책 검사(`scripts/policy.py`, `scripts/comment_ratchet.py`, 66개 테스트) 모두 PASS.
 - **실제 로컬 LLM 실측**: RTX 3090 24 GiB 워크스테이션의 `llama.cpp` (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL` + `DFlash-2`)와 SSH 루프백 터널로 연결해 **12개 경제권 전체 실측 완료** — **12/12 개인정보 누출 0건** (`1.81s~4.13s`).
 - **실제 OpenAI Responses API 실측**: `LLM_API_MODE=responses` (`gpt-6-luna`) 연동 검증 완료 (`2s`, 누출 0건).
 

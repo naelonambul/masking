@@ -43,6 +43,32 @@ struct TestApp {
     calls: Arc<AtomicUsize>,
 }
 impl TestApp {
+    async fn health(&self) -> Value {
+        self.client
+            .get(format!("{}/health", self.base))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    async fn assert_no_output(&self, url: &str) {
+        for path in ["preview", "download"] {
+            let response = self
+                .client
+                .get(format!("{url}/{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 409);
+            assert!(response.bytes().await.unwrap().is_empty());
+        }
+    }
+
     async fn start(mode: &'static str, auth: bool) -> Self {
         Self::with_config(mode, auth, Config::default()).await
     }
@@ -295,31 +321,14 @@ async fn failures_are_closed() {
         assert!(info["error"].is_string());
         assert!(!info.to_string().contains("홍길동"));
         assert_eq!(app.calls.load(Ordering::SeqCst), calls);
-        for path in ["preview", "download"] {
-            let response = app
-                .client
-                .get(format!("{url}/{path}"))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 409);
-            assert!(response.bytes().await.unwrap().is_empty());
-        }
+        app.assert_no_output(&url).await;
     }
 }
 
 #[tokio::test]
 async fn token_and_health() {
     let app = TestApp::start("ok", true).await;
-    let health = app
-        .client
-        .get(format!("{}/health", app.base))
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
+    let health = app.health().await;
     assert_eq!(health["auth_enabled"], true);
     assert_eq!(health["default_regions"], json!(["KR"]));
     assert_eq!(
@@ -621,17 +630,8 @@ async fn log_safety() {
 #[tokio::test]
 async fn health_advertises_formats_and_encodings() {
     let app = TestApp::start("formats", false).await;
-    let health = app
-        .client
-        .get(format!("{}/health", app.base))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
+    let health = app.health().await;
+    assert_eq!(health["ocr_enabled"], false);
     assert_eq!(
         health["supported_formats"],
         json!([
@@ -799,16 +799,7 @@ async fn malformed_package_fails_after_admission_without_exposing_content() {
         assert!(info["error"].is_string());
         assert!(!info.to_string().contains("CANARY"));
         assert!(!info.to_string().contains("private"));
-        for path in ["preview", "download"] {
-            let response = app
-                .client
-                .get(format!("{url}/{path}"))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 409);
-            assert!(response.bytes().await.unwrap().is_empty());
-        }
+        app.assert_no_output(&url).await;
     }
     assert_eq!(app.calls.load(Ordering::SeqCst), 0);
 }
@@ -1181,14 +1172,189 @@ async fn pdf_worker_rejects_scans_and_encryption() {
         let info = app.poll(&url).await;
         assert_eq!(info["status"], "failed");
         assert_eq!(info["error"], error);
-        let response = app
-            .client
-            .get(format!("{url}/download"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 409);
-        assert!(response.bytes().await.unwrap().is_empty());
+        app.assert_no_output(&url).await;
     }
+    assert_eq!(app.calls.load(Ordering::SeqCst), 0);
+}
+
+async fn ocr_app(url: &str, enabled: bool) -> TestApp {
+    TestApp::with_config(
+        "formats",
+        false,
+        Config {
+            ocr_enabled: enabled,
+            ocr_base_url: url.into(),
+            ocr_timeout_secs: 1,
+            ..Config::default()
+        },
+    )
+    .await
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+#[tokio::test]
+async fn local_ocr_masks_images_and_scanned_pages() {
+    use pdf_fixtures::*;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let bridge = serve(Router::new().route(
+        "/ocr",
+        post(
+            move |headers: HeaderMap, bytes: axum::body::Bytes| async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                assert!(!headers.contains_key("authorization"));
+                let pages = match headers["content-type"].to_str().unwrap() {
+                    "image/png" => {
+                        assert_eq!(&bytes[..], PNG);
+                        1
+                    }
+                    "image/jpeg" => {
+                        assert_eq!(&bytes[..], b"\xff\xd8\xff");
+                        1
+                    }
+                    "image/webp" => {
+                        assert_eq!(&bytes[..], b"RIFF1234WEBP");
+                        1
+                    }
+                    "application/pdf" => {
+                        lopdf::Document::load_mem(&bytes).unwrap().get_pages().len()
+                    }
+                    _ => panic!(),
+                };
+                Json(json!({"pages":vec!["홍길동 (Hong Gil-dong)\r\nHong Gil-dong";pages]}))
+            },
+        ),
+    ))
+    .await;
+    let app = ocr_app(&bridge, true).await;
+    let health = app.health().await;
+    assert_eq!(health["ocr_enabled"], true);
+    for (ext, format, bytes) in [
+        ("png", "png", PNG),
+        ("jpg", "jpeg", b"\xff\xd8\xff"),
+        ("jpeg", "jpeg", b"\xff\xd8\xff"),
+        ("webp", "webp", b"RIFF1234WEBP"),
+    ] {
+        assert!(
+            health["supported_formats"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(ext))
+        );
+        let (_, text) = app
+            .masked_document(document(ext, bytes.to_vec()), format, "md")
+            .await;
+        assert_eq!(text, "[PERSON_1] ([PERSON_1])\n[PERSON_1]");
+    }
+    for pages in [&[None][..], &[Some(VISIBLE), None], &[None; 20]] {
+        let (_, text) = app
+            .masked_document(document("pdf", pdf(pages, &[], false)), "pdf", "md")
+            .await;
+        assert_eq!(text.matches("[PERSON_1]").count(), 3 * pages.len());
+        assert_eq!(
+            text.matches("# Page ").count(),
+            if pages.len() == 1 { 0 } else { pages.len() }
+        );
+        assert!(!text.contains("Hong"));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 7);
+}
+
+#[tokio::test]
+async fn ocr_preflight_blocks_ineligible_uploads() {
+    use pdf_fixtures::*;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let bridge = serve(Router::new().route(
+        "/ocr",
+        post(move || async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            StatusCode::BAD_GATEWAY
+        }),
+    ))
+    .await;
+    let disabled = ocr_app(&bridge, false).await;
+    assert_eq!(
+        disabled
+            .post_document(document("png", PNG.to_vec()))
+            .await
+            .status(),
+        400
+    );
+    let app = ocr_app(&bridge, true).await;
+    use lopdf::{Document, Stream, dictionary};
+    let mut doc = Document::load_mem(&pdf(&[None], &[], false)).unwrap();
+    let file = doc.add_object(Stream::new(dictionary! {}, b"hidden".to_vec()));
+    let spec = doc.add_object(dictionary! {"Type"=>"Filespec","EF"=>dictionary!{"F"=>file}});
+    let id = doc.get_pages()[&1];
+    doc.get_dictionary_mut(id)
+        .unwrap()
+        .set("AF", vec![spec.into()]);
+    let mut attached = Vec::new();
+    doc.save_to(&mut attached).unwrap();
+    for (service, data) in [
+        (&app, attached),
+        (&disabled, pdf(&[None], &[], false)),
+        (&app, pdf(&[None], &[], true)),
+        (&app, pdf(&[Some("")], &[], false)),
+        (&app, pdf(&[None; 21], &[], false)),
+        (&app, pdf(&[None], &[b"<Invoice/>"], false)),
+        (&app, pdf(&[None, Some(VISIBLE)], &[b"unknown"], false)),
+    ] {
+        let (url, _) = service
+            .queue_document(document("pdf", data), "pdf", "md")
+            .await;
+        assert_eq!(service.poll(&url).await["status"], "failed");
+    }
+    assert_eq!(app.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(disabled.calls.load(Ordering::SeqCst), 0);
+    app.masked_document(
+        document("pdf", pdf(&[Some(VISIBLE)], &[], false)),
+        "pdf",
+        "md",
+    )
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn bridge_failures_never_release_partial_text() {
+    use pdf_fixtures::*;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let bridge = serve(Router::new().route(
+        "/ocr",
+        post(move || async move {
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 => (StatusCode::BAD_GATEWAY, "private").into_response(),
+                1 => Json(json!({"pages":["private"]})).into_response(),
+                2 => Json(json!({"pages":["private"," "]})).into_response(),
+                3 => "x".repeat(8 * 1024 * 1024 + 1).into_response(),
+                _ => {
+                    sleep(Duration::from_secs(2)).await;
+                    StatusCode::BAD_GATEWAY.into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+    let app = ocr_app(&bridge, true).await;
+    for error in [
+        "OCR failed",
+        "Incomplete OCR response",
+        "Empty OCR page",
+        "OCR response too large",
+        "OCR timed out",
+    ] {
+        let (url, _) = app
+            .queue_document(document("pdf", pdf(&[None; 2], &[], false)), "pdf", "md")
+            .await;
+        let info = app.poll(&url).await;
+        assert_eq!(info["status"], "failed");
+        assert_eq!(info["error"], error);
+        app.assert_no_output(&url).await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
     assert_eq!(app.calls.load(Ordering::SeqCst), 0);
 }

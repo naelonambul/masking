@@ -13,7 +13,7 @@ Record agreed observable requirements directly. Connect acceptance criteria to u
 1. **문서 업로드 및 다운로드 (Phase 2A~2F 확장)**
    - 사용자는 웹 UI 또는 HTTP API를 통해 텍스트·구조화 문서(`.txt`, `.md`, `.csv`, `.tsv`, `.json`, `.yaml`, `.xml`, `.log`), 개방형 워드프로세서(`.docx`, 한국 공공 `.hwpx`, EU/영국 공공 `.odt`), 스프레드시트(`.xlsx`, `.ods`), 프레젠테이션(`.pptx`, `.odp`), 이메일(`.eml`), 중국 공공/전자영수증(`.ofd`), 디지털 `.pdf` 및 하이브리드 `PDF/A-3`(Factur-X/ZUGFeRD·ZATCA 내장 XML) 문서를 업로드할 수 있다.
    - 텍스트 문서는 `UTF-8`(BOM 포함) 외에 경제권별 레거시 인코딩(`CP949/EUC-KR`, `Shift_JIS`, `GB18030`, `Windows-1252`, `Windows-1256`)을 자동 감지 또는 명시적 `encoding` 옵션으로 디코딩한다.
-   - 컨테이너·이메일·PDF 문서(`.docx`, `.hwpx`, `.odt`, `.xlsx`, `.ods`, `.pptx`, `.odp`, `.ofd`, `.eml`, `.pdf`)는 숨은 메타데이터·주석·삭제된 수정 이력·숨겨진 시트/슬라이드·발표자 노트·수식·전송 헤더·미인식 첨부파일을 제외하고 허용된 가시 콘텐츠(및 인식된 하이브리드 인보이스 XML)만 추출해 정규화된 UTF-8 Markdown(`.md`)으로 출력한다. 스캔 이미지 PDF 및 암호화 PDF는 fail-closed 거부한다.
+   - 컨테이너·이메일·PDF 문서(`.docx`, `.hwpx`, `.odt`, `.xlsx`, `.ods`, `.pptx`, `.odp`, `.ofd`, `.eml`, `.pdf`)는 숨은 메타데이터·주석·삭제된 수정 이력·숨겨진 시트/슬라이드·발표자 노트·수식·전송 헤더·미인식 첨부파일을 제외하고 허용된 가시 콘텐츠(및 인식된 하이브리드 인보이스 XML)만 추출해 정규화된 UTF-8 Markdown(`.md`)으로 출력한다. 기본값(`OCR_ENABLED=false`)에서는 스캔 이미지 PDF 및 암호화 PDF를 fail-closed 거부하며, `OCR_ENABLED=true`로 로컬 OCR 브리지(`ocr-bridge/`, Docker 또는 네이티브 루프백 전용)를 명시 활성화한 경우에 한해 `.png`/`.jpg`/`.webp` 이미지와 첨부파일 없는 20페이지 이하 스캔/혼합 PDF를 인메모리 로컬 OCR 후 마스킹한다.
    - 구조화 텍스트(`.json`, `.xml`, `.csv`/`.tsv`)는 마스킹 후에도 유효한 구문(예: JSON 숫자형 식별자 따옴표 치환, XML 이스케이프, CSV 인용/줄바꿈)을 보존한다.
    - 마스킹 처리가 완료되면 원본 파일명의 PII 유출 및 실행 가능 확장자를 방지하기 위해 익명화된 안전한 파일명(`masked-<짧은ID>.<안전한확장자>`)으로 다운로드한다.
 2. **로컬 LLM + 정형 정규식 하이브리드 마스킹**
@@ -74,6 +74,9 @@ Record agreed observable requirements directly. Connect acceptance criteria to u
   - `MASKING_REGIONS` (기본값: `KR`, 쉼표로 구분된 경제권 코드 목록: `KR`, `US`, `JP`, `CN`, `EU`, `UK`, `SEA`, `GCC`, `IN`, `CA`, `AU`, `LATAM`, 또는 `none`)
   - `JOB_TTL_SECS` (기본값: `1800` = 30분)
   - `MAX_CONCURRENT_JOBS` (기본값: `2`)
+  - `OCR_ENABLED` (기본값: `false`, 활성화 시 `OCR_BASE_URL` 및 `LLM_BASE_URL` 모두 루프백 강제)
+  - `OCR_BASE_URL` (기본값: `http://127.0.0.1:8083`, 로컬 `ocr-bridge/` 주소)
+  - `OCR_TIMEOUT_SECS` (기본값: `600`)
 - **HTTP API**:
   - `GET /` — 웹 UI (영문 기본, EN/한국어 전환 지원)
   - `GET /health` — 서버 상태 및 설정된 로컬 LLM 연결 상태 확인

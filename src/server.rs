@@ -73,9 +73,17 @@ async fn authorize(State(app): State<App>, req: Request, next: Next) -> Response
 
 async fn health(State(app): State<App>) -> Json<Value> {
     let c = &app.config;
+    let mut formats = vec![
+        "txt", "md", "csv", "tsv", "json", "xml", "yaml", "docx", "hwpx", "odt", "xlsx", "ods",
+        "pptx", "odp", "eml", "ofd", "pdf",
+    ];
+    if c.ocr_enabled {
+        formats.extend(["png", "jpg", "jpeg", "webp"]);
+    }
     Json(json!({
         "status":"ok",
-        "supported_formats":["txt","md","csv","tsv","json","xml","yaml","docx","hwpx","odt","xlsx","ods","pptx","odp","eml","ofd","pdf"],
+        "ocr_enabled":c.ocr_enabled,
+        "supported_formats":formats,
         "supported_encodings":["auto","utf-8","cp949","shift_jis","gb18030","windows-1252","windows-1256"],
         "llm_base_url":c.llm_base_url,
         "llm_model":c.llm_model,
@@ -157,6 +165,15 @@ async fn upload(
                 text,
                 ends,
                 encoding,
+            }
+        }
+        detect::Input::Image(format) => {
+            if !app.config.ocr_enabled {
+                return Err((StatusCode::BAD_REQUEST, "OCR disabled"));
+            }
+            Upload::Package {
+                bytes,
+                hint: Some(format),
             }
         }
         detect::Input::Package(hint) => Upload::Package { bytes, hint },

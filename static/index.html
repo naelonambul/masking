@@ -459,6 +459,7 @@
         accessTokenPlaceholder: "Enter server access token",
         dropTitle: "Drop a document here, or click to select",
         dropHint: "Supports text/data (.txt, .md, .csv, .json, .xml), Office/public (.docx, .hwpx, .odt, .xlsx, .ods, .pptx, .odp, .ofd), email (.eml), and digital PDF (.pdf)",
+        dropHintOcr: "Supports text/data, Office/public, email (.eml), digital & scanned PDF (.pdf, up to 20 OCR pages), and images (.png, .jpg, .webp) via local OCR",
         encodingSelectLabel: "Text Encoding",
         encodingAuto: "Auto (UTF-8 / Regional)",
         regionModulesLabel: "Economic-Zone Rules",
@@ -466,6 +467,7 @@
         regionsLabel: (list) => `Rules: ${list.length ? ["GLOBAL", ...list].join(", ") : "GLOBAL"}`,
         formatLabel: (inFmt, outFmt) => inFmt ? `Format: ${inFmt.toUpperCase()} → ${(outFmt || inFmt).toUpperCase()}` : "",
         stageExtracting: "Extracting",
+        stageOcr: "Running local OCR",
         regionNames: {
           KR: "KR (Korea)",
           US: "US (United States)",
@@ -551,6 +553,7 @@
         accessTokenPlaceholder: "서버 액세스 토큰 입력",
         dropTitle: "문서를 여기에 끌어다 놓거나 클릭해 선택하세요",
         dropHint: "텍스트/데이터(.txt, .md, .csv, .json, .xml), 오피스·공공(.docx, .hwpx, .odt, .xlsx, .ods, .pptx, .odp, .ofd), 이메일(.eml), 디지털 PDF(.pdf) 지원",
+        dropHintOcr: "텍스트/데이터, 오피스·공공, 이메일(.eml), 디지털·스캔 PDF(.pdf, OCR 최대 20페이지), 이미지(.png, .jpg, .webp) 로컬 OCR 지원",
         encodingSelectLabel: "텍스트 인코딩",
         encodingAuto: "자동 감지 (UTF-8 / 경제권 레거시)",
         regionModulesLabel: "경제권별 정형 규칙",
@@ -558,6 +561,7 @@
         regionsLabel: (list) => `적용 규칙: ${list.length ? ["GLOBAL", ...list].join(", ") : "GLOBAL"}`,
         formatLabel: (inFmt, outFmt) => inFmt ? `포맷: ${inFmt.toUpperCase()} → ${(outFmt || inFmt).toUpperCase()}` : "",
         stageExtracting: "문서 추출 중",
+        stageOcr: "로컬 OCR 처리 중",
         regionNames: {
           KR: "KR (한국)",
           US: "US (미국)",
@@ -648,6 +652,8 @@
     let regionsInitialized = false;
 
     const $ = (id) => document.getElementById(id);
+    const BASE_ACCEPT = $("file-input").getAttribute("accept") || "";
+    const OCR_ACCEPT = `${BASE_ACCEPT},.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp`;
 
     function t(key) {
       return I18N[lang][key];
@@ -729,6 +735,10 @@
       $("health-model").textContent = data.llm_model || "";
       $("health-url").textContent = data.llm_base_url || "";
       $("token-row").classList.toggle("visible", Boolean(data.auth_enabled));
+      const ocrOn = Boolean(data.ocr_enabled);
+      $("file-input").setAttribute("accept", ocrOn ? OCR_ACCEPT : BASE_ACCEPT);
+      const hintEl = document.querySelector("[data-i18n='dropHint']");
+      if (hintEl) hintEl.textContent = ocrOn ? t("dropHintOcr") : t("dropHint");
       if (Array.isArray(data.supported_regions) && data.supported_regions.length > 0) {
         supportedRegions = data.supported_regions;
       }
@@ -838,7 +848,7 @@
         badge.textContent = t("statusFailed");
       } else if (job.status === "running") {
         badge.className = "badge warn";
-        badge.textContent = job.stage === "extracting" ? t("stageExtracting") : t("statusRunning");
+        badge.textContent = job.stage === "ocr" ? t("stageOcr") : (job.stage === "extracting" ? t("stageExtracting") : t("statusRunning"));
       } else {
         badge.className = "badge warn";
         badge.textContent = t("statusQueued");
@@ -847,7 +857,7 @@
       const totalChunks = typeof job.total_chunks === "number" ? job.total_chunks : 0;
       const pct = totalChunks > 0 ? Math.round((job.completed_chunks / totalChunks) * 100) : 0;
       $("progress-fill").style.width = `${job.status === "completed" ? 100 : pct}%`;
-      $("job-progress-text").textContent = totalChunks > 0 ? t("chunksLabel")(job.completed_chunks, totalChunks) : (job.stage === "extracting" ? t("stageExtracting") : "");
+      $("job-progress-text").textContent = totalChunks > 0 ? t("chunksLabel")(job.completed_chunks, totalChunks) : (job.stage === "ocr" ? t("stageOcr") : (job.stage === "extracting" ? t("stageExtracting") : ""));
       $("job-format-text").textContent = t("formatLabel")(job.input_format, job.output_format);
       $("job-encoding-text").textContent = job.detected_encoding ? t("encodingLabel")(job.detected_encoding) : "";
       $("job-countries-text").textContent = t("regionsLabel")(Array.isArray(job.regions) ? job.regions : []);

@@ -24,7 +24,7 @@ impl Default for ExtractBudget {
             max_total_decompressed_bytes: 64 * 1024 * 1024,
             max_entry_bytes: 16 * 1024 * 1024,
             max_compression_ratio: 100,
-            max_extracted_utf8_bytes: 8 * 1024 * 1024,
+            max_extracted_utf8_bytes: super::MAX_EXTRACTED_BYTES,
             max_xml_depth: 128,
             max_xml_attrs: 128,
             max_spreadsheet_cells: 250_000,

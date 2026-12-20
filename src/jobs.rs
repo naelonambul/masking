@@ -1,9 +1,10 @@
 use crate::{
     config::Config,
     detector::Region,
-    format::{DocumentFormat, OutputFormat, detect, pdf, structured},
+    format::{DocumentFormat, MAX_OCR_PAGES, OutputFormat, detect, pdf, structured},
     llm::OpenAiCompatibleClient,
     masking::{self, Counts},
+    ocr::OcrClient,
 };
 use axum::body::Bytes;
 use serde::Serialize;
@@ -29,6 +30,7 @@ enum Status {
 enum Stage {
     Queued,
     Extracting,
+    Ocr,
     Masking,
     Completed,
     Failed,
@@ -79,6 +81,7 @@ pub struct Jobs {
     ttl: Duration,
     chunk_max_chars: usize,
     max_retained_bytes: usize,
+    ocr: Option<OcrClient>,
     pub model: OpenAiCompatibleClient,
 }
 fn now() -> u64 {
@@ -138,6 +141,7 @@ impl Jobs {
             ttl,
             chunk_max_chars: c.chunk_max_chars,
             max_retained_bytes: c.max_upload_bytes.saturating_mul(4).max(16 * 1024 * 1024),
+            ocr: c.ocr_enabled.then(|| OcrClient::new(c)).transpose()?,
             model: OpenAiCompatibleClient::new(c)?,
         });
         let weak = Arc::downgrade(&jobs);
@@ -241,18 +245,31 @@ impl Jobs {
                 format, text, ends, ..
             } => (format, text, ends),
             Upload::Package {
-                hint: Some(Pdf),
+                hint: Some(format @ (Pdf | Png | Jpeg | Webp)),
                 bytes,
             } => {
-                let bin = match &self.pdf_worker_bin {
-                    Some(path) => path.clone(),
-                    None => std::env::current_exe().map_err(|_| "Document extraction stopped")?,
+                use crate::format::FormatError::OcrRequired;
+                let result = if format == Pdf {
+                    let bin = match &self.pdf_worker_bin {
+                        Some(path) => path.clone(),
+                        None => {
+                            std::env::current_exe().map_err(|_| "Document extraction stopped")?
+                        }
+                    };
+                    pdf::extract_via_worker(&bytes, &bin, self.pdf_worker_timeout).await
+                } else {
+                    Err(OcrRequired(1))
                 };
-                let text = pdf::extract_via_worker(&bytes, &bin, self.pdf_worker_timeout)
-                    .await
-                    .map_err(|err| err.to_string())?;
+                let text = match (result, &self.ocr) {
+                    (Ok(text), _) => text,
+                    (Err(OcrRequired(pages @ 1..=MAX_OCR_PAGES)), Some(ocr)) => {
+                        self.entries().get_mut(&id).unwrap().info.stage = Stage::Ocr;
+                        ocr.extract(format, bytes, pages).await?
+                    }
+                    (Err(err), _) => return Err(err.to_string()),
+                };
                 let ends = crate::text::chunk_ends(&text, self.chunk_max_chars);
-                (Pdf, text, ends)
+                (format, text, ends)
             }
             Upload::Package { hint, bytes } => {
                 let max = self.chunk_max_chars;

@@ -1,0 +1,31 @@
+services:
+  llama-ocr:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    command: >-
+      --model /models/PaddleOCR-VL-1.8-GGUF.gguf
+      --mmproj /models/PaddleOCR-VL-1.8-GGUF-mmproj.gguf
+      --alias PaddleOCR-VL-1.8 --n-gpu-layers 99
+      --host 0.0.0.0 --port 8082 --ctx-size 16384 --parallel 1
+    volumes:
+      - ${OCR_MODELS_DIR:-./models}:/models:ro
+    deploy: &gpu
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  ocr-bridge:
+    build: .
+    ports:
+      - "127.0.0.1:8083:8083"
+    environment:
+      OCR_VL_SERVER_URL: http://llama-ocr:8082/v1
+    volumes:
+      - paddlex-cache:/cache/paddlex
+    depends_on: [llama-ocr]
+    deploy: *gpu
+
+volumes:
+  paddlex-cache:
