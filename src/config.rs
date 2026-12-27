@@ -1,5 +1,5 @@
 use crate::detector::Region;
-use std::{env, net::SocketAddr, path::PathBuf, str::FromStr};
+use std::{collections::HashMap, env, path::PathBuf, str::FromStr};
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -26,8 +26,6 @@ impl FromStr for LlmApiMode {
 #[derive(Clone)]
 pub struct Config {
     pub default_regions: Vec<Region>,
-    pub bind_addr: SocketAddr,
-    pub access_token: Option<String>,
     pub llm_base_url: String,
     pub llm_api_mode: LlmApiMode,
     pub allow_remote_llm: bool,
@@ -41,9 +39,7 @@ pub struct Config {
     pub chunk_max_chars: usize,
     pub pdf_worker_bin: Option<PathBuf>,
     pub pdf_worker_timeout_secs: u64,
-    pub max_upload_bytes: usize,
-    pub job_ttl_secs: u64,
-    pub max_concurrent_jobs: usize,
+    pub max_input_bytes: usize,
 }
 
 #[derive(Debug, Error)]
@@ -54,8 +50,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             default_regions: vec![Region::Kr],
-            bind_addr: ([127, 0, 0, 1], 8080).into(),
-            access_token: None,
             llm_base_url: "http://127.0.0.1:11434/v1".into(),
             llm_api_mode: LlmApiMode::default(),
             allow_remote_llm: false,
@@ -69,9 +63,7 @@ impl Default for Config {
             chunk_max_chars: 3000,
             pdf_worker_bin: None,
             pdf_worker_timeout_secs: 15,
-            max_upload_bytes: 10485760,
-            job_ttl_secs: 1800,
-            max_concurrent_jobs: 2,
+            max_input_bytes: 10485760,
         }
     }
 }
@@ -89,33 +81,60 @@ fn parse_regions(value: &str) -> Result<Vec<Region>, ConfigError> {
 
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_env_with(true, &HashMap::new())
+    }
+
+    pub fn from_env_with(
+        mask: bool,
+        overrides: &HashMap<&str, String>,
+    ) -> Result<Self, ConfigError> {
         let mut c = Self::default();
+        let setting = |key: &'static str| match overrides.get(key) {
+            Some(value) => Ok(Some(value.clone())),
+            None => optional(key),
+        };
         macro_rules! load {
             ($field:ident,$key:literal) => {
-                if let Some(value) = optional($key)? {
+                if let Some(value) = setting($key)? {
                     c.$field = value.parse().map_err(|_| ConfigError($key))?;
                 }
             };
         }
-        if let Some(value) = optional("MASKING_REGIONS")? {
+        if let Some(value) = setting("MASKING_REGIONS")? {
             c.default_regions = parse_regions(&value)?;
         }
-        load!(bind_addr, "MASKING_BIND_ADDR");
-        c.access_token = optional("MASKING_ACCESS_TOKEN")?;
-        load!(llm_base_url, "LLM_BASE_URL");
-        load!(llm_api_mode, "LLM_API_MODE");
-        load!(allow_remote_llm, "ALLOW_REMOTE_LLM");
+        if mask {
+            load!(llm_base_url, "LLM_BASE_URL");
+            load!(llm_api_mode, "LLM_API_MODE");
+            load!(allow_remote_llm, "ALLOW_REMOTE_LLM");
+            load!(llm_model, "LLM_MODEL");
+            c.llm_api_key = match optional("LLM_API_KEY")? {
+                Some(value) => Some(value),
+                None => optional("LLM_API_KEY_FILE")?
+                    .map(|file| {
+                        std::fs::read_to_string(file).map_err(|_| ConfigError("LLM_API_KEY_FILE"))
+                    })
+                    .transpose()?,
+            };
+            if let Some(key) = &mut c.llm_api_key {
+                key.truncate(key.trim_end_matches(['\r', '\n']).len());
+                if key.trim().is_empty() || key.contains(['\r', '\n']) {
+                    return Err(ConfigError("LLM_API_KEY"));
+                }
+            }
+            load!(llm_timeout_secs, "LLM_TIMEOUT_SECS");
+        }
         load!(allow_container_net, "ALLOW_CONTAINER_NET");
-        load!(llm_model, "LLM_MODEL");
-        c.llm_api_key = optional("LLM_API_KEY")?;
-        load!(llm_timeout_secs, "LLM_TIMEOUT_SECS");
         load!(ocr_enabled, "OCR_ENABLED");
         load!(ocr_base_url, "OCR_BASE_URL");
         load!(ocr_timeout_secs, "OCR_TIMEOUT_SECS");
         load!(chunk_max_chars, "CHUNK_MAX_CHARS");
-        load!(max_upload_bytes, "MAX_UPLOAD_BYTES");
-        load!(job_ttl_secs, "JOB_TTL_SECS");
-        load!(max_concurrent_jobs, "MAX_CONCURRENT_JOBS");
+        load!(pdf_worker_timeout_secs, "PDF_WORKER_TIMEOUT_SECS");
+        if env::var_os("MAX_INPUT_BYTES").is_some() {
+            load!(max_input_bytes, "MAX_INPUT_BYTES");
+        } else {
+            load!(max_input_bytes, "MAX_UPLOAD_BYTES");
+        }
         c.validate()?;
         Ok(c)
     }
@@ -160,18 +179,8 @@ impl Config {
         for (invalid, key) in [
             (self.llm_timeout_secs == 0, "LLM_TIMEOUT_SECS"),
             (self.chunk_max_chars == 0, "CHUNK_MAX_CHARS"),
-            (self.max_upload_bytes == 0, "MAX_UPLOAD_BYTES"),
-            (self.job_ttl_secs == 0, "JOB_TTL_SECS"),
-            (
-                !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.max_concurrent_jobs),
-                "MAX_CONCURRENT_JOBS",
-            ),
-            (
-                self.access_token
-                    .as_ref()
-                    .is_some_and(|s| s.trim().is_empty()),
-                "MASKING_ACCESS_TOKEN",
-            ),
+            (self.max_input_bytes == 0, "MAX_INPUT_BYTES"),
+            (self.pdf_worker_timeout_secs == 0, "PDF_WORKER_TIMEOUT_SECS"),
         ] {
             if invalid {
                 return Err(ConfigError(key));

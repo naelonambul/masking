@@ -2,7 +2,7 @@
 
 ## 1. Modular economic-zone detectors (`src/detector/`)
 
-`GLOBAL` always runs. One or more regional modules are enabled by default via `MASKING_REGIONS` (default `KR`) and can be overridden per upload (`regions` multipart field or Web UI checkboxes).
+`GLOBAL` always runs. One or more regional modules are enabled by default via `MASKING_REGIONS` (default `KR`) and can be overridden per invocation with `--regions <csv>` (`all`, `none`, or comma-separated region codes).
 
 | Code | Economic Zone | Deterministic Rules (Checksum / Format Validated) |
 |---|---|---|

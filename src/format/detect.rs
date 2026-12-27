@@ -114,7 +114,7 @@ fn binary_signatures() {
 }
 
 #[test]
-fn anonymous_output_names() {
+fn text_output_extensions() {
     for (name, ext) in [
         ("홍길동.txt", "txt"),
         ("홍길동.md", "md"),
@@ -139,10 +139,7 @@ fn anonymous_output_names() {
         let Input::Text(format) = classify(b"test", name).unwrap() else {
             panic!()
         };
-        assert_eq!(
-            format.output().filename(uuid::Uuid::nil()),
-            format!("masked-00000000.{ext}")
-        );
+        assert_eq!(format.output().extension(), ext);
     }
 }
 

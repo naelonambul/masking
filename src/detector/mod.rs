@@ -81,7 +81,10 @@ impl Region {
         self.detector().code()
     }
 
-    pub(crate) fn parse_list(value: &str) -> Result<Vec<Self>, &'static str> {
+    pub fn parse_list(value: &str) -> Result<Vec<Self>, &'static str> {
+        if value.trim().eq_ignore_ascii_case("all") {
+            return Ok(Self::ALL.to_vec());
+        }
         let mut regions = Vec::new();
         if value.trim().eq_ignore_ascii_case("none") {
             return Ok(regions);

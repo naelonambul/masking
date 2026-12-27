@@ -20,6 +20,7 @@
     "docs/regions-and-formats.md",
     "docs/verification-report.md",
     "intent.md",
+    "skills/masking/SKILL.md",
     "spec.md"
   ],
   "forbidden_components": [

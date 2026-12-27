@@ -99,13 +99,6 @@ impl OutputFormat {
             Self::Yaml => "yaml",
         }
     }
-    pub(crate) fn filename(self, id: uuid::Uuid) -> String {
-        format!(
-            "masked-{}.{}",
-            &id.simple().to_string()[..8],
-            self.extension()
-        )
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

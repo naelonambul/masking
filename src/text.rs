@@ -1,4 +1,4 @@
-// Store only end offsets so queued jobs need one copy of the document.
+// Store only end offsets so chunked inputs need one copy of the document.
 pub fn chunk_ends(text: &str, max: usize) -> Vec<usize> {
     let mut ends = Vec::new();
     let mut used = 0;

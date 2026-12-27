@@ -25,10 +25,11 @@ enum Response {
 }
 
 pub fn run_worker_stdio() -> io::Result<()> {
-    let limit = std::env::var("MAX_UPLOAD_BYTES")
+    let limit = std::env::var("MAX_INPUT_BYTES")
+        .or_else(|_| std::env::var("MAX_UPLOAD_BYTES"))
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or_else(|| crate::config::Config::default().max_upload_bytes)
+        .unwrap_or_else(|| crate::config::Config::default().max_input_bytes)
         .min(ExtractBudget::default().max_total_decompressed_bytes);
     let mut bytes = Vec::new();
     io::stdin()
@@ -58,8 +59,8 @@ pub async fn extract_via_worker(
     let mut child = Command::new(worker_bin)
         .args(["--extract-worker", "pdf"])
         .env_clear()
-        // Forward only the size of this already-admitted upload.
-        .env("MAX_UPLOAD_BYTES", bytes.len().to_string())
+        // Forward only the size of this input.
+        .env("MAX_INPUT_BYTES", bytes.len().to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
