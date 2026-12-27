@@ -20,7 +20,7 @@
 | `AU` | Australia | `AU_TFN` (ATO MOD-11), `AU_ABN` (ATO MOD-89), AU `PHONE` |
 | `LATAM` | Latin America | Brazil `BR_CPF` & `BR_CNPJ` (MOD-11), Mexico `MX_CURP`, LATAM `PHONE` (`+55`, `+52`, `+54`, `+56`, `+57`) |
 
-In addition, the LLM extractor handles contextual entities (`PERSON`, `ORG`, `ADDRESS`, `ACCOUNT`, `DRIVER_LICENSE`, `PASSPORT`, `VEHICLE`, `OTHER_PII`, plus all structured categories above).
+In addition, callers (such as a local AI agent) can pass contextual entities via `--spans` or `--spans-stdin` using categories such as `PERSON`, `ORG`, `ADDRESS`, `ACCOUNT`, `DRIVER_LICENSE`, `PASSPORT`, `VEHICLE`, `OTHER_PII`, or any structured category above.
 
 ## 2. Supported document formats (`src/format/`)
 

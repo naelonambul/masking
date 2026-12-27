@@ -7,14 +7,11 @@ use lopdf::{Document, Object, ObjectId, Stream};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::Path,
-    process::Stdio,
-    time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -49,47 +46,15 @@ pub fn run_worker_stdio() -> io::Result<()> {
     Ok(())
 }
 
-pub async fn extract_via_worker(
+pub fn extract_via_worker(
     bytes: &[u8],
     worker_bin: &Path,
     timeout: Duration,
 ) -> Result<String, FormatError> {
     let limit = ExtractBudget::default().max_extracted_utf8_bytes;
-    let wire_limit = limit + 64 * 1024;
-    let mut child = Command::new(worker_bin)
-        .args(["--extract-worker", "pdf"])
-        .env_clear()
-        // Forward only the size of this input.
-        .env("MAX_INPUT_BYTES", bytes.len().to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| IncompleteExtraction)?;
-    let mut input = child.stdin.take().ok_or(IncompleteExtraction)?;
-    let output = child.stdout.take().ok_or(IncompleteExtraction)?;
-    let mut data = Vec::new();
-    let exchange = async {
-        input.write_all(bytes).await?;
-        drop(input);
-        output
-            .take(wire_limit as u64 + 1)
-            .read_to_end(&mut data)
-            .await?;
-        if data.len() > wire_limit {
-            return Err(io::Error::other("Worker response too large"));
-        }
-        child.wait().await
-    };
-    match tokio::time::timeout(timeout, exchange).await {
-        Err(_) => {
-            let _ = child.kill().await;
-            return Err(ExtractionTimeout);
-        }
-        Ok(Ok(status)) if status.success() => {}
-        _ => return Err(IncompleteExtraction),
-    }
+    let mut command = Command::new(worker_bin);
+    command.args(["--extract-worker", "pdf"]);
+    let data = exchange(command, bytes, timeout, limit + 64 * 1024)?;
     match serde_json::from_slice(&data).map_err(|_| IncompleteExtraction)? {
         Response::Success { ok: true, markdown }
             if markdown.len() <= limit && !markdown.trim().is_empty() =>
@@ -101,6 +66,92 @@ pub async fn extract_via_worker(
     }
 }
 
+fn exchange(
+    mut command: Command,
+    bytes: &[u8],
+    timeout: Duration,
+    wire_limit: usize,
+) -> Result<Vec<u8>, FormatError> {
+    if bytes.len() > ExtractBudget::default().max_total_decompressed_bytes {
+        return Err(ArchiveLimitExceeded);
+    }
+    let bytes = bytes.to_vec();
+    let start = Instant::now();
+    let mut child = command
+        .env_clear()
+        .env("MAX_INPUT_BYTES", bytes.len().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| IncompleteExtraction)?;
+
+    // Own both pipe ends in separate threads so neither a full pipe nor a
+    // stalled worker can block the deadline check.
+    let result = (|| {
+        let mut input = child.stdin.take().ok_or(IncompleteExtraction)?;
+        let output = child.stdout.take().ok_or(IncompleteExtraction)?;
+        let writer = thread::Builder::new()
+            .spawn(move || input.write_all(&bytes))
+            .map_err(|_| IncompleteExtraction)?;
+        let reader = thread::Builder::new()
+            .spawn(move || {
+                let mut data = Vec::new();
+                output
+                    .take(wire_limit as u64 + 1)
+                    .read_to_end(&mut data)
+                    .map_err(|_| IncompleteExtraction)?;
+                if data.len() > wire_limit {
+                    return Err(IncompleteExtraction);
+                }
+                Ok(data)
+            })
+            .map_err(|_| IncompleteExtraction)?;
+
+        let mut reader = Some(reader);
+        let mut writer = Some(writer);
+        let mut response = None;
+        loop {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(ExtractionTimeout);
+            }
+            if writer.as_ref().is_some_and(thread::JoinHandle::is_finished) {
+                writer
+                    .take()
+                    .unwrap()
+                    .join()
+                    .map_err(|_| IncompleteExtraction)?
+                    .map_err(|_| IncompleteExtraction)?;
+            }
+            if reader.as_ref().is_some_and(thread::JoinHandle::is_finished) {
+                response = Some(
+                    reader
+                        .take()
+                        .unwrap()
+                        .join()
+                        .map_err(|_| IncompleteExtraction)??,
+                );
+            }
+            if writer.is_none()
+                && reader.is_none()
+                && let Some(status) = child.try_wait().map_err(|_| IncompleteExtraction)?
+            {
+                if !status.success() {
+                    return Err(IncompleteExtraction);
+                }
+                return response.ok_or(IncompleteExtraction);
+            }
+            thread::sleep(remaining.min(Duration::from_millis(2)));
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
 fn append(out: &mut String, text: &str, limit: usize) -> Result<(), FormatError> {
     if out.len() + text.len() > limit {
         return Err(ArchiveLimitExceeded);
@@ -109,9 +160,9 @@ fn append(out: &mut String, text: &str, limit: usize) -> Result<(), FormatError>
     Ok(())
 }
 
-fn unsupported_object(obj: &Object, ocr: bool) -> bool {
+fn unsupported_object(obj: &Object) -> bool {
     let dict = match obj {
-        Object::Array(items) => return items.iter().any(|v| unsupported_object(v, ocr)),
+        Object::Array(items) => return items.iter().any(unsupported_object),
         Object::Dictionary(dict) => dict,
         Object::Stream(stream) => &stream.dict,
         Object::Name(name) => return name == b"JavaScript" || name == b"JS",
@@ -120,10 +171,9 @@ fn unsupported_object(obj: &Object, ocr: bool) -> bool {
     dict.get(b"Subtype")
         .and_then(Object::as_name)
         .is_ok_and(|s| s == b"FileAttachment")
-        || (ocr && (dict.has(b"EF") || dict.has(b"AF") || dict.has(b"EmbeddedFiles")))
         || dict.has(b"JS")
         || dict.has(b"JavaScript")
-        || dict.iter().any(|(_, value)| unsupported_object(value, ocr))
+        || dict.iter().any(|(_, value)| unsupported_object(value))
 }
 
 fn has_image(doc: &Document, page: ObjectId, budget: &mut ExtractBudget) -> lopdf::Result<bool> {
@@ -200,8 +250,6 @@ fn extract_in_worker(bytes: &[u8]) -> Result<String, FormatError> {
         return Err(ArchiveLimitExceeded);
     }
     let mut out = String::new();
-    let page_count = pages.len();
-    let mut needs_ocr = false;
     let mut digital = false;
     for (number, id) in pages {
         // Bound page inflation before lopdf concatenates the content streams.
@@ -222,7 +270,9 @@ fn extract_in_worker(bytes: &[u8]) -> Result<String, FormatError> {
             .map_err(|_| IncompleteExtraction)?;
         let text = text.trim();
         if text.is_empty() {
-            needs_ocr |= has_image(&doc, id, &mut budget).map_err(|_| IncompleteExtraction)?;
+            if has_image(&doc, id, &mut budget).map_err(|_| IncompleteExtraction)? {
+                return Err(ScannedPdf);
+            }
         } else {
             digital = true;
         }
@@ -233,23 +283,10 @@ fn extract_in_worker(bytes: &[u8]) -> Result<String, FormatError> {
         }
         append(&mut out, "\n", limit)?;
     }
-    if doc
-        .objects
-        .values()
-        .any(|obj| unsupported_object(obj, needs_ocr))
-    {
+    if doc.objects.values().any(unsupported_object) {
         return Err(UnsupportedContent);
     }
     let files = attachments(&doc).map_err(|_| UnsupportedContent)?;
-    if needs_ocr {
-        if !files.is_empty() {
-            return Err(UnsupportedContent);
-        }
-        if page_count > super::MAX_OCR_PAGES {
-            return Err(ArchiveLimitExceeded);
-        }
-        return Err(OcrRequired(page_count));
-    }
     if !digital {
         return Err(IncompleteExtraction);
     }
@@ -424,6 +461,53 @@ mod fixtures;
 mod tests {
     use super::{fixtures::*, *};
 
+    #[cfg(unix)]
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_handles_full_pipes_and_exact_wire_limit() {
+        let bytes = vec![b'x'; 1024 * 1024];
+        let data = exchange(
+            shell("/bin/cat"),
+            &bytes,
+            Duration::from_secs(5),
+            bytes.len(),
+        )
+        .unwrap();
+        assert_eq!(data, bytes);
+        assert_eq!(
+            exchange(shell("printf abc"), b"", Duration::from_secs(5), 2),
+            Err(IncompleteExtraction)
+        );
+        assert_eq!(
+            exchange(shell("exit 1"), b"", Duration::from_secs(5), 2),
+            Err(IncompleteExtraction)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_deadline_covers_blocked_input_and_closed_pipes() {
+        for script in ["exec /bin/sleep 10", "exec 1>&-; exec /bin/sleep 10"] {
+            let start = Instant::now();
+            let bytes = if script.starts_with("exec 1") {
+                vec![]
+            } else {
+                vec![0; 1024 * 1024]
+            };
+            assert_eq!(
+                exchange(shell(script), &bytes, Duration::from_millis(100), 32),
+                Err(ExtractionTimeout)
+            );
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+    }
+
     #[test]
     fn digital_pages_exclude_metadata_and_annotations() {
         let data = pdf(&[Some(VISIBLE); 2], &[], false);
@@ -434,12 +518,9 @@ mod tests {
     }
 
     #[test]
-    fn ocr_requires_complete_preflight() {
+    fn rejects_scanned_and_mixed_pages() {
         for pages in [&[None][..], &[Some(VISIBLE), None], &[None; 20]] {
-            assert_eq!(
-                extract_in_worker(&pdf(pages, &[], false)),
-                Err(OcrRequired(pages.len()))
-            );
+            assert_eq!(extract_in_worker(&pdf(pages, &[], false)), Err(ScannedPdf));
         }
         assert_eq!(
             extract_in_worker(&pdf(&[Some("")], &[], false)),
@@ -447,13 +528,14 @@ mod tests {
         );
         assert_eq!(
             extract_in_worker(&pdf(&[None; 21], &[], false)),
-            Err(ArchiveLimitExceeded)
+            Err(ScannedPdf)
         );
         assert_eq!(
             extract_in_worker(&pdf(&[None], &[b"<Invoice/>"], false)),
-            Err(UnsupportedContent)
+            Err(ScannedPdf)
         );
-        let mut doc = Document::load_mem(&pdf(&[None, Some(VISIBLE)], &[], false)).unwrap();
+        let mut doc =
+            Document::load_mem(&pdf(&[Some(VISIBLE), Some(VISIBLE)], &[], false)).unwrap();
         let last = doc.get_page_contents(doc.get_pages()[&2])[0];
         doc.get_object_mut(last)
             .unwrap()

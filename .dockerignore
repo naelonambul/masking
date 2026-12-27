@@ -1,6 +1,5 @@
 target/
 .git/
-ocr-bridge/
 docs/
 scripts/
 tests/

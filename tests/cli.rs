@@ -1,13 +1,10 @@
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    io::Write,
     path::PathBuf,
-    process::Command,
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
-    thread,
-    time::Duration,
 };
 
 #[path = "support/pdf.rs"]
@@ -46,11 +43,17 @@ impl Drop for Temp {
 
 fn run(cmd: &mut Command, code: i32) -> String {
     let out = cmd.output().unwrap();
+    check(cmd, out, code)
+}
+
+fn check(cmd: &Command, out: Output, code: i32) -> String {
     let err = String::from_utf8(out.stderr).unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(code), "{err}");
     for secret in [
-        "mock-secret",
+        "Acme Labs",
+        "12 Main Street",
+        "Park Jimin",
         "CANARY",
         "Alice Smith",
         "홍길동",
@@ -71,107 +74,15 @@ fn run(cmd: &mut Command, code: i32) -> String {
     text
 }
 
-fn serve(mut socket: TcpStream) {
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut input = BufReader::new(&socket);
-    let mut lines = (&mut input).lines().map(Result::unwrap);
-    let route = lines.next().unwrap();
-    let mut length = None;
-    let mut auth = None;
-    for line in lines.take_while(|s| !s.is_empty()) {
-        let (name, value) = line.split_once(':').unwrap();
-        match name.to_ascii_lowercase().as_str() {
-            "content-length" => length = Some(value.trim().parse().unwrap()),
-            "authorization" => auth = Some(value.trim().to_owned()),
-            _ => {}
-        }
-    }
-    assert_eq!(auth.as_deref(), Some("Bearer mock-secret"));
-    let mut bytes = vec![0; length.unwrap()];
-    input.read_exact(&mut bytes).unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["model"], "test-model");
-    let responses = route.starts_with("POST /v1/responses ");
-    let chunk = if responses {
-        &body["input"]
-    } else {
-        assert!(route.starts_with("POST /v1/chat/completions "));
-        &body["messages"][1]["content"]
-    }
-    .as_str()
-    .unwrap();
-    let spans: Vec<_> = ["홍길동", "Alice Smith"]
-        .into_iter()
-        .filter(|name| chunk.contains(name))
-        .map(|name| json!({"text":name,"category":"PERSON"}))
-        .collect();
-    let content = json!({"spans":spans}).to_string();
-    let reply = if responses {
-        json!({"status":"completed","output":[{
-            "type":"message","status":"completed",
-            "content":[{"type":"output_text","text":content}]
-        }]})
-    } else {
-        json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]})
-    };
-    respond(&mut socket, reply);
+fn mask(dir: &Temp, args: &[&str], code: i32) -> String {
+    run(dir.cli(&["mask"]).args(args), code)
 }
 
-fn respond(socket: &mut TcpStream, reply: Value) {
-    let body = reply.to_string();
-    write!(socket,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    ).unwrap();
-}
-
-fn mask(dir: &Temp, args: &[&str], file_key: bool, remote: bool, code: i32) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    // IPv4-mapped IPv6 fails IpAddr::is_loopback but still reaches only our local listener.
-    let host = if remote {
-        "[::ffff:127.0.0.1]"
-    } else {
-        "127.0.0.1"
-    };
-    let mut cmd = dir.cli(&["mask"]);
-    cmd.args(args).args([
-        "--model",
-        "test-model",
-        "--base-url",
-        &format!("http://{host}:{}/v1", addr.port()),
-    ]);
-    if file_key {
-        dir.write("key", "mock-secret\r\n");
-        cmd.env("LLM_API_KEY_FILE", dir.0.join("key"));
-    } else {
-        cmd.env("LLM_API_KEY", "mock-secret");
-    }
-    let worker = thread::spawn(move || {
-        let mut calls = 0;
-        for stream in listener.incoming() {
-            let stream = stream.unwrap();
-            let mut byte = [0];
-            if stream.peek(&mut byte).unwrap() == 0 {
-                break;
-            }
-            serve(stream);
-            calls += 1;
-        }
-        calls
-    });
-    let result = run(&mut cmd, code);
-    // Wake accept with an empty connection after the process exits.
-    drop(TcpStream::connect(addr).unwrap());
-    let calls = worker.join().unwrap();
-    if code == 0 {
-        assert!(calls > 0);
-    } else {
-        assert_eq!(calls, 0);
-    }
-    result
+fn person_file(dir: &Temp, name: &str) {
+    dir.write(
+        "spans.json",
+        json!({"spans":[{"text":name,"category":"PERSON"}]}).to_string(),
+    );
 }
 
 fn package(parts: &[(&str, &str)]) -> Vec<u8> {
@@ -226,44 +137,114 @@ fn office() -> [(&'static str, Vec<u8>); 2] {
 #[test]
 fn utf8_summary_and_non_clobber() {
     let d = Temp::new();
-    d.write("report.txt", "Alice Smith 010-1234-5678");
-    let summary: Value =
-        serde_json::from_str(&mask(&d, &["report.txt", "--json"], false, false, 0)).unwrap();
+    let source = "900101-1234567 010-1234-5678 220-81-62517 110111-0000002 mail@example.org 4111111111111111";
+    let masked = "[RRN_1] [PHONE_1] [BRN_1] [CRN_1] [EMAIL_1] [CARD_1]";
+    d.write("report.txt", source);
+    let summary: Value = serde_json::from_str(&mask(&d, &["report.txt", "--json"], 0)).unwrap();
     assert_eq!(summary["input_format"], "txt");
     assert_eq!(summary["output_format"], "txt");
     assert_eq!(summary["encoding"], "utf-8");
     assert_eq!(summary["output_path"], "report.masked.txt");
-    assert_eq!(summary["counts"], json!({"PERSON":1,"PHONE":1}));
-    assert_eq!(summary["total_masked"], 2);
-    assert_eq!(summary["chunks"], 1);
-    assert_eq!(d.read("report.masked.txt"), "[PERSON_1] [PHONE_1]");
+    assert_eq!(
+        summary["counts"],
+        json!({"RRN":1,"PHONE":1,"BRN":1,"CRN":1,"EMAIL":1,"CARD":1})
+    );
+    assert_eq!(summary["total_masked"], 6);
+    assert!(summary.get("chunks").is_none());
+    assert_eq!(d.read("report.masked.txt"), masked);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(d.0.join("report.masked.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
     d.write("report.masked.txt", "keep");
-    mask(&d, &["report.txt"], false, false, 1);
+    mask(&d, &["report.txt"], 1);
     assert_eq!(d.read("report.masked.txt"), "keep");
-    mask(&d, &["report.txt", "--overwrite"], false, false, 0);
-    assert_eq!(d.read("report.masked.txt"), "[PERSON_1] [PHONE_1]");
+    mask(&d, &["report.txt", "--overwrite"], 0);
+    assert_eq!(d.read("report.masked.txt"), masked);
+    assert_eq!(d.read("report.txt"), source);
 }
 
 #[test]
-fn key_file_responses_and_remote_opt_in() {
+fn stdin_spans_merge_aliases_and_deterministic_matches() {
+    let d = Temp::new();
+    d.write("input.txt","Park Jimin 박지민 (Park Jimin) Acme Labs 010-1234-5678\n\n12 Main Street 박지민 Park Jimin Acme Labs");
+    let spans = json!({"spans":[
+        {"text":"박지민","category":"PERSON"},
+        {"text":"Acme","category":"PERSON"},
+        {"text":"Acme Labs","category":"ORG"},
+        {"text":"12 Main Street","category":"ADDRESS"},
+        {"text":"010-1234-5678","category":"OTHER_PII"}
+    ]});
+    let mut cmd = d.cli(&["mask", "input.txt", "--spans-stdin", "--stdout"]);
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), &spans).unwrap();
+    assert_eq!(
+        check(&cmd, child.wait_with_output().unwrap(), 0),
+        "[PERSON_1] [PERSON_1] ([PERSON_1]) [ORG_1] [PHONE_1]\n\n[ADDRESS_1] [PERSON_1] [PERSON_1] [ORG_1]"
+    );
+    assert!(!d.0.join("input.masked.txt").exists());
+}
+
+#[test]
+fn supplied_aliases_and_spans_file_protection() {
+    let d = Temp::new();
+    d.write("a.txt", "Park Jimin\n박지민");
+    let spans = r#"[{"text":"박지민 (Park Jimin)","category":"PERSON"}]"#;
+    d.write("entities.json", spans);
+    assert_eq!(
+        mask(&d, &["a.txt", "--spans", "entities.json", "--stdout"], 0),
+        "[PERSON_1]\n[PERSON_1]"
+    );
+    mask(
+        &d,
+        &[
+            "a.txt",
+            "--spans",
+            "entities.json",
+            "-o",
+            "./entities.json",
+            "--overwrite",
+        ],
+        1,
+    );
+    assert_eq!(d.read("entities.json"), spans);
+}
+
+#[test]
+fn invalid_and_oversized_spans_fail_before_output() {
     let d = Temp::new();
     d.write("input.txt", "Alice Smith");
-    mask(&d, &["input.txt", "--stdout"], true, true, 1);
-    assert_eq!(
-        mask(
-            &d,
-            &[
-                "input.txt",
-                "--stdout",
-                "--api-mode",
-                "responses",
-                "--allow-remote-llm"
-            ],
-            true,
-            true,
-            0
-        ),
-        "[PERSON_1]"
+    let args = ["input.txt", "--spans", "spans.json"];
+    d.write("spans.json", r#"{"spans":[CANARY]}"#);
+    mask(&d, &args, 1);
+    for invalid in [
+        r#"{"spans":[{"text":" ","category":"PERSON"}]}"#,
+        r#"{"spans":[{"text":"Alice Smith","category":"INVALID"}]}"#,
+    ] {
+        d.write("spans.json", invalid);
+        mask(&d, &args, 1);
+    }
+    let mut oversized = br#"{"spans":[]}"#.to_vec();
+    oversized.resize(4 * 1024 * 1024 + 1, b' ');
+    d.write("spans.json", oversized);
+    mask(&d, &args, 1);
+    run(
+        d.cli(&["mask", "input.txt", "--spans-stdin"])
+            .stdin(fs::File::open(d.0.join("spans.json")).unwrap()),
+        1,
     );
     assert!(!d.0.join("input.masked.txt").exists());
 }
@@ -277,11 +258,14 @@ fn usage_errors() {
             &["--stdout", "-o", "out"][..],
             &["--stdout", "--json"],
             &["--encoding", "bad"],
-            &["--api-key", "mock-secret"],
         ] {
             run(d.cli(&[command, "a.txt"]).args(options), 2);
         }
     }
+    run(
+        &mut d.cli(&["mask", "a.txt", "--spans", "file", "--spans-stdin"]),
+        2,
+    );
     run(&mut d.cli(&["extract", "a.txt", "--json"]), 2);
     run(&mut d.cli(&["mask", "a.txt", "--regions", "invalid"]), 2);
     assert!(!d.0.join("out").exists());
@@ -290,25 +274,19 @@ fn usage_errors() {
 #[test]
 fn cp949_auto_and_explicit_extraction() {
     let d = Temp::new();
-    let (bytes, _, errors) = encoding_rs::EUC_KR.encode("한글 홍길동");
+    let (bytes, _, errors) = encoding_rs::EUC_KR.encode("한글 010-1234-5678");
     assert!(!errors);
     d.write("legacy.txt", bytes);
-    let summary: Value = serde_json::from_str(&mask(
-        &d,
-        &["legacy.txt", "--json", "-o", "masked"],
-        false,
-        false,
-        0,
-    ))
-    .unwrap();
+    let summary: Value =
+        serde_json::from_str(&mask(&d, &["legacy.txt", "--json", "-o", "masked"], 0)).unwrap();
     assert_eq!(summary["encoding"], "euc-kr");
-    assert_eq!(d.read("masked"), "한글 [PERSON_1]");
+    assert_eq!(d.read("masked"), "한글 [PHONE_1]");
     assert_eq!(
         run(
             &mut d.cli(&["extract", "legacy.txt", "--encoding", "cp949", "--stdout"]),
             0
         ),
-        "한글 홍길동"
+        "한글 010-1234-5678"
     );
     run(
         &mut d.cli(&["extract", "legacy.txt", "--encoding", "utf-8"]),
@@ -319,23 +297,32 @@ fn cp949_auto_and_explicit_extraction() {
 #[test]
 fn structured_values_and_quoted_csv() {
     let d = Temp::new();
+    person_file(&d, "홍길동");
     d.write(
         "a.json",
         r#"{"names":["홍길동","홍길동"],"card":4111111111111111,"count":42,"active":true}"#,
     );
     let out = mask(
         &d,
-        &["a.json", "--stdout", "--regions", "none"],
-        false,
-        false,
+        &[
+            "a.json",
+            "--spans",
+            "spans.json",
+            "--stdout",
+            "--regions",
+            "none",
+        ],
         0,
     );
     assert_eq!(
         serde_json::from_str::<Value>(&out).unwrap(),
         json!({"names":["[PERSON_1]","[PERSON_1]"],"card":"[CARD_1]","count":42,"active":true})
     );
-    d.write("a.csv", "name,note\n홍길동,\"one,two\n홍길동\"\n");
-    let out = mask(&d, &["a.csv", "--stdout"], false, false, 0);
+    d.write(
+        "a.csv",
+        "name,note\n홍길동,\"one,two\n홍길동 010-1234-5678\"\n",
+    );
+    let out = mask(&d, &["a.csv", "--spans", "spans.json", "--stdout"], 0);
     let mut csv = csv::Reader::from_reader(out.as_bytes());
     assert_eq!(
         csv.headers().unwrap(),
@@ -346,7 +333,7 @@ fn structured_values_and_quoted_csv() {
         rows,
         vec![csv::StringRecord::from(vec![
             "[PERSON_1]",
-            "one,two\n[PERSON_1]"
+            "one,two\n[PERSON_1] [PHONE_1]"
         ])]
     );
 }
@@ -354,18 +341,15 @@ fn structured_values_and_quoted_csv() {
 #[test]
 fn office_mask_and_offline_extract() {
     let d = Temp::new();
+    person_file(&d, "홍길동");
     for (ext, data) in office() {
         let name = format!("report.{ext}");
         d.write(&name, data);
-        let raw = run(
-            d.cli(&["extract", &name])
-                .env("LLM_BASE_URL", "http://127.0.0.1:1/v1"),
-            0,
-        );
+        let raw = run(&mut d.cli(&["extract", &name]), 0);
         assert!(raw.contains("Report 홍길동"));
         assert!(raw.contains("010-1234-5678"));
         assert!(!raw.contains("CANARY"));
-        mask(&d, &[&name, "--overwrite"], false, false, 0);
+        mask(&d, &[&name, "--overwrite", "--spans", "spans.json"], 0);
         let text = d.read("report.masked.md");
         assert_eq!(
             text,
@@ -401,13 +385,7 @@ fn xlsx_multiple_sheets() {
                 ("xl/worksheets/sheet2.xml", &sheet(second)),
             ]),
     );
-    let text = mask(
-        &d,
-        &["a.xlsx", "--stdout", "--regions", "US,EU"],
-        false,
-        false,
-        0,
-    );
+    let text = mask(&d, &["a.xlsx", "--stdout", "--regions", "US,EU"], 0);
     let (one, two) = text.split_once("# Sheet 2").unwrap();
     assert!(one.starts_with("# Sheet 1") && one.contains("[SSN_1]"));
     assert!(two.contains("[SSN_1] [IBAN_1]"));
@@ -416,6 +394,7 @@ fn xlsx_multiple_sheets() {
 #[test]
 fn digital_pdf_worker_and_extract_file_summary() {
     let d = Temp::new();
+    person_file(&d, "Alice Smith");
     let invoice = invoice_xml("Invoice");
     d.write(
         "a.pdf",
@@ -430,9 +409,14 @@ fn digital_pdf_worker_and_extract_file_summary() {
     );
     let text = mask(
         &d,
-        &["a.pdf", "--regions", "EU", "--stdout"],
-        false,
-        false,
+        &[
+            "a.pdf",
+            "--spans",
+            "spans.json",
+            "--regions",
+            "EU",
+            "--stdout",
+        ],
         0,
     );
     assert_eq!(
@@ -460,7 +444,7 @@ fn invalid_documents_fail_without_leaking_content() {
     for (name, reason) in [
         ("broken.docx", "document"),
         ("locked.pdf", "encrypt"),
-        ("scan.pdf", "ocr"),
+        ("scan.pdf", "scanned"),
     ] {
         for command in ["extract", "mask"] {
             let err = run(&mut d.cli(&[command, name, "--stdout"]), 1).to_ascii_lowercase();
@@ -509,10 +493,7 @@ fn formats_and_regions() {
         );
         assert!(text.contains(label));
     }
-    assert_eq!(
-        formats["ocr_formats"],
-        json!({"png":"md","jpeg":"md","webp":"md"})
-    );
+    assert!(formats.get("ocr_formats").is_none());
     let regions: Value = serde_json::from_str(&run(&mut d.cli(&["regions", "--json"]), 0)).unwrap();
     let text = run(&mut d.cli(&["regions"]), 0);
     let codes = regions["regions"].as_array().unwrap();
@@ -546,52 +527,47 @@ fn offline_input_limits_and_precedence() {
     let d = Temp::new();
     d.write("a.txt", "test");
     let mut cmd = d.cli(&["extract", "a.txt"]);
-    cmd.env("MAX_UPLOAD_BYTES", "3")
-        .env("LLM_API_KEY_FILE", "missing")
-        .env("LLM_BASE_URL", "invalid");
+    cmd.env("MAX_UPLOAD_BYTES", "3");
     assert!(run(&mut cmd, 1).contains("MAX_INPUT_BYTES"));
     assert_eq!(run(cmd.env("MAX_INPUT_BYTES", "4"), 0), "test");
     assert!(run(cmd.env("MAX_INPUT_BYTES", "2"), 1).contains("MAX_INPUT_BYTES"));
 }
 
 #[test]
-fn optional_ocr_is_local_and_receives_no_credentials() {
+fn xml_and_tsv_preserve_structure() {
     let d = Temp::new();
-    let png = b"\x89PNG\r\n\x1a\n";
-    d.write("scan.png", png);
-    let mut cmd = d.cli(&["extract", "scan.png"]);
-    cmd.env("LLM_API_KEY", "mock-secret");
-    assert!(run(&mut cmd, 1).contains("OCR"));
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut input = BufReader::new(&stream);
-        let mut lines = (&mut input).lines().map(Result::unwrap);
-        assert!(lines.next().unwrap().starts_with("POST /ocr "));
-        for header in lines.take_while(|s| !s.is_empty()) {
-            assert!(!header.to_ascii_lowercase().starts_with("authorization:"));
-        }
-        let mut body = [0; 8];
-        input.read_exact(&mut body).unwrap();
-        assert_eq!(&body, png);
-        respond(&mut stream, json!({"pages":["Alice Smith"]}));
-    });
-    assert_eq!(
-        run(cmd.args(["--ocr", "--ocr-base-url", &url]), 0),
-        "Alice Smith"
+    person_file(&d, "홍길동");
+    d.write(
+        "a.xml",
+        r#"<x a="홍길동 &amp; &quot;">홍길동 &lt; <![CDATA[a@example.org]]></x>"#,
     );
-    server.join().unwrap();
+    assert_eq!(
+        mask(&d, &["a.xml", "--stdout", "--spans", "spans.json"], 0),
+        r#"<x a="[PERSON_1] &amp; &quot;">[PERSON_1] &lt; [EMAIL_1]</x>"#
+    );
+    d.write(
+        "spans.json",
+        json!({"spans":[
+            {"text":"Acme Labs","category":"ORG"},
+            {"text":"12 Main Street","category":"ADDRESS"}
+        ]})
+        .to_string(),
+    );
+    d.write("a.tsv", "Acme Labs\t12 Main Street\t010-1234-5678\n");
+    let out = mask(&d, &["a.tsv", "--stdout", "--spans", "spans.json"], 0);
+    assert_eq!(out.trim_end(), "[ORG_1]\t[ADDRESS_1]\t[PHONE_1]");
 }
 
 #[test]
 fn overwrite_keeps_input_and_does_not_follow_destination_links() {
     let d = Temp::new();
     d.write("source.txt", "original");
-    run(
-        &mut d.cli(&["extract", "source.txt", "-o", "./source.txt", "--overwrite"]),
-        1,
-    );
+    for command in ["mask", "extract"] {
+        run(
+            &mut d.cli(&[command, "source.txt", "-o", "./source.txt", "--overwrite"]),
+            1,
+        );
+    }
     assert_eq!(d.read("source.txt"), "original");
     #[cfg(unix)]
     {
@@ -610,12 +586,6 @@ fn overwrite_keeps_input_and_does_not_follow_destination_links() {
 fn all_regions_and_global_detectors() {
     let d = Temp::new();
     d.write("a.txt", "010-1234-5678 123-45-6789 mail@example.org");
-    let text = mask(
-        &d,
-        &["a.txt", "--regions", "all", "--stdout"],
-        false,
-        false,
-        0,
-    );
+    let text = mask(&d, &["a.txt", "--regions", "all", "--stdout"], 0);
     assert_eq!(text, "[PHONE_1] [SSN_1] [EMAIL_1]");
 }

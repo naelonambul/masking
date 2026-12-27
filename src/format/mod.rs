@@ -17,7 +17,6 @@ mod xml;
 use serde::Serialize;
 use thiserror::Error;
 
-pub(crate) const MAX_OCR_PAGES: usize = 20;
 pub(crate) const MAX_EXTRACTED_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -42,9 +41,6 @@ pub enum DocumentFormat {
     Eml,
     Ofd,
     Pdf,
-    Png,
-    Jpeg,
-    Webp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -75,9 +71,6 @@ impl DocumentFormat {
             | Self::Odp
             | Self::Eml
             | Self::Ofd
-            | Self::Png
-            | Self::Jpeg
-            | Self::Webp
             | Self::Pdf => OutputFormat::Markdown,
             Self::Csv => OutputFormat::Csv,
             Self::Tsv => OutputFormat::Tsv,
@@ -131,8 +124,8 @@ pub enum FormatError {
     UnsupportedContent,
     #[error("Incomplete document extraction")]
     IncompleteExtraction,
-    #[error("Document requires OCR")]
-    OcrRequired(usize),
+    #[error("Scanned PDF is unsupported")]
+    ScannedPdf,
     #[error("Document extraction timed out")]
     ExtractionTimeout,
     #[error("Invalid document output")]

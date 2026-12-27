@@ -1,13 +1,13 @@
 use Error::{Runtime, Usage};
 use masking::{
-    config::{Config, LlmApiMode},
+    Entity,
+    config::Config,
     detector::Region,
     format::{DocumentFormat, TextEncoding},
     pipeline,
 };
 use serde_json::json;
 use std::{
-    collections::HashMap,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -26,18 +26,12 @@ File options:
   --overwrite           Allow replacing an existing file
   --json                Print metadata only (extract requires -o)
   --encoding <enc>      auto (default), utf-8, cp949, shift_jis, gb18030, windows-1252, windows-1256
-  --ocr                 Enable local OCR
-  --ocr-base-url <url>  Set OCR service URL
 
 Mask options:
   --regions <csv>       Region codes, all or none (default MASKING_REGIONS or KR)
-  --model <id>          Override LLM_MODEL
-  --base-url <url>      Override LLM_BASE_URL
-  --api-mode <mode>     chat or responses
-  --allow-remote-llm    Permit a remote model without OCR
-  --allow-container-net Permit container service names
-
-Set LLM_API_KEY or LLM_API_KEY_FILE in the environment.";
+  --spans <path>        Read contextual entities from JSON (4 MiB maximum)
+  --spans-stdin         Read the same JSON from stdin instead of --spans
+  Example: {\"spans\":[{\"text\":\"Alice\",\"category\":\"PERSON\"}]}";
 
 pub enum Error {
     Usage(&'static str),
@@ -84,22 +78,17 @@ fn list(command: &str, json: bool) -> Result<(), Error> {
             "windows-1252",
             "windows-1256",
         ];
-        let mut catalog = json!({"formats":{},"ocr_formats":{},"encodings":encodings});
-        for (key, items) in [
-            ("formats", formats.as_slice()),
-            ("ocr_formats", &[Png, Jpeg, Webp][..]),
-        ] {
+        let mut catalog = json!({"formats":{},"encodings":encodings});
+        if !json {
+            writeln!(out, "formats (input -> output)")?;
+        }
+        for format in formats {
+            let label = json!(format);
+            let name = label.as_str().unwrap();
+            let ext = format.output().extension();
+            catalog["formats"][name] = json!(ext);
             if !json {
-                writeln!(out, "{key} (input -> output)")?;
-            }
-            for &format in items {
-                let label = json!(format);
-                let name = label.as_str().unwrap();
-                let ext = format.output().extension();
-                catalog[key][name] = json!(ext);
-                if !json {
-                    writeln!(out, "  {name} -> {ext}")?;
-                }
+                writeln!(out, "  {name} -> {ext}")?;
             }
         }
         if json {
@@ -109,6 +98,24 @@ fn list(command: &str, json: bool) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+fn read_spans(reader: impl Read) -> Result<Vec<Entity>, Error> {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    #[derive(serde::Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum Input {
+        Document { spans: Vec<Entity> },
+        Array(Vec<Entity>),
+    }
+    let mut data = Vec::new();
+    reader.take(LIMIT + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > LIMIT {
+        return Err(Runtime("Spans exceed 4 MiB".into()));
+    }
+    match serde_json::from_slice(&data).map_err(|_| Runtime("Invalid spans JSON".into()))? {
+        Input::Document { spans } | Input::Array(spans) => Ok(spans),
+    }
 }
 
 pub fn run() -> Result<(), Error> {
@@ -144,7 +151,9 @@ pub fn run() -> Result<(), Error> {
     let mut overwrite = false;
     let mut summary = false;
     let mut encoding = None;
-    let mut settings = HashMap::new();
+    let mut regions = None;
+    let mut spans = None;
+    let mut spans_stdin = false;
     while let Some(arg) = args.next() {
         let arg = arg?;
         let mut value = || {
@@ -153,52 +162,34 @@ pub fn run() -> Result<(), Error> {
                 .filter(|v| !v.starts_with('-') && !v.trim().is_empty())
                 .ok_or(Usage("Missing option value"))
         };
-        let (key, val) = match arg.as_str() {
+        match arg.as_str() {
             "-h" | "--help" => return Ok(writeln!(io::stdout(), "{HELP}")?),
             "--stdout" => {
                 stdout = true;
-                continue;
             }
             "--overwrite" => {
                 overwrite = true;
-                continue;
             }
             "--json" => {
                 summary = true;
-                continue;
             }
             "-o" | "--output" if output.is_none() => {
                 output = Some(PathBuf::from(value()?));
-                continue;
             }
             "--encoding" => {
                 encoding = TextEncoding::parse(&value()?).map_err(|_| Usage("Invalid encoding"))?;
-                continue;
             }
-            "--ocr" => ("OCR_ENABLED", "true".into()),
-            "--ocr-base-url" => ("OCR_BASE_URL", value()?),
             "--regions" if mask => {
-                let csv = value()?;
-                Region::parse_list(&csv).map_err(|_| Usage("Invalid regions"))?;
-                ("MASKING_REGIONS", csv)
+                regions =
+                    Some(Region::parse_list(&value()?).map_err(|_| Usage("Invalid regions"))?);
             }
-            "--api-mode" if mask => {
-                let mode = value()?;
-                mode.parse::<LlmApiMode>()
-                    .map_err(|_| Usage("Expected chat or responses"))?;
-                ("LLM_API_MODE", mode)
-            }
-            "--model" if mask => ("LLM_MODEL", value()?),
-            "--base-url" if mask => ("LLM_BASE_URL", value()?),
-            "--allow-remote-llm" if mask => ("ALLOW_REMOTE_LLM", "true".into()),
-            "--allow-container-net" if mask => ("ALLOW_CONTAINER_NET", "true".into()),
+            "--spans" if mask && spans.is_none() => spans = Some(value()?),
+            "--spans-stdin" if mask => spans_stdin = true,
             path if !path.starts_with('-') && input.is_none() => {
                 input = Some(PathBuf::from(path));
-                continue;
             }
             _ => return Err(Usage("Unexpected argument")),
         };
-        settings.insert(key, val);
     }
     let input = input.ok_or(Usage("Missing input"))?;
     if stdout && (output.is_some() || summary) {
@@ -207,22 +198,20 @@ pub fn run() -> Result<(), Error> {
     if !mask && summary && output.is_none() {
         return Err(Usage("extract --json requires -o <path>"));
     }
-    let mut config = Config::from_env_with(mask, &settings).map_err(|e| Runtime(e.to_string()))?;
+    if spans_stdin && spans.is_some() {
+        return Err(Usage("--spans conflicts with --spans-stdin"));
+    }
+    let mut config = Config::from_env_with_regions(regions).map_err(|e| Runtime(e.to_string()))?;
     config.pdf_worker_bin = Some(std::env::current_exe()?);
     let mut bytes = Vec::new();
     File::open(&input)?
         .take((config.max_input_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     let name = input
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or(Usage("Expected a file"))?;
-    let doc = runtime
-        .block_on(pipeline::extract(&config, name, bytes, encoding))
-        .map_err(Runtime)?;
+    let doc = pipeline::extract(&config, name, bytes, encoding).map_err(Runtime)?;
     let format = doc.format;
     let encoding = doc.encoding;
     if mask && !stdout && output.is_none() {
@@ -239,19 +228,25 @@ pub fn run() -> Result<(), Error> {
         if !overwrite {
             return Err(Runtime(EXISTS.into()));
         }
-        if input.canonicalize()? == path.canonicalize()? {
+        let destination = path.canonicalize()?;
+        let spans_path = spans.as_ref().map(std::fs::canonicalize).transpose()?;
+        if input.canonicalize()? == destination || spans_path.as_ref() == Some(&destination) {
             return Err(Runtime("Input and output must be different files".into()));
         }
     }
     let result = if mask {
-        runtime
-            .block_on(pipeline::mask(&config, doc))
-            .map_err(Runtime)?
+        let entities = if let Some(path) = spans {
+            read_spans(File::open(path)?)?
+        } else if spans_stdin {
+            read_spans(io::stdin().lock())?
+        } else {
+            Vec::new()
+        };
+        pipeline::mask(&config, doc, &entities).map_err(Runtime)?
     } else {
         pipeline::Masked {
             text: doc.text,
             counts: Default::default(),
-            chunks: 0,
         }
     };
     if let Some(path) = output {
@@ -264,7 +259,6 @@ pub fn run() -> Result<(), Error> {
                 "output_path": path,
                 "counts": result.counts,
                 "total_masked": result.counts.values().sum::<usize>(),
-                "chunks": result.chunks,
             });
             writeln!(io::stdout(), "{report}")?;
         }

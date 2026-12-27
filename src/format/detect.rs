@@ -2,7 +2,6 @@ use super::{DocumentFormat as F, FormatError, email, package};
 
 pub(crate) enum Input {
     Text(F),
-    Image(F),
     Package(Option<F>),
 }
 
@@ -14,26 +13,12 @@ pub(crate) fn classify(bytes: &[u8], name: &str) -> Result<Input, FormatError> {
         .rsplit_once('.')
         .map_or("", |(_, ext)| ext)
         .to_ascii_lowercase();
-    let image = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some(F::Png)
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some(F::Jpeg)
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        Some(F::Webp)
-    } else {
-        None
-    };
-    let expected = match ext.as_str() {
-        "png" => Some(F::Png),
-        "jpg" | "jpeg" => Some(F::Jpeg),
-        "webp" => Some(F::Webp),
-        _ => None,
-    };
-    if image != expected {
-        return Err(FormatError::FormatMismatch);
-    }
-    if let Some(format) = image {
-        return Ok(Input::Image(format));
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp")
+        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"\xff\xd8\xff")
+        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+    {
+        return Err(FormatError::UnsupportedFormat);
     }
     let hint = match ext.as_str() {
         "ofd" => Some(F::Ofd),
@@ -144,16 +129,15 @@ fn text_output_extensions() {
 }
 
 #[test]
-fn image_signatures_require_matching_extensions() {
-    for (name, data, format) in [
-        ("a.PNG", b"\x89PNG\r\n\x1a\n".as_slice(), F::Png),
-        ("a.jpg", b"\xff\xd8\xff", F::Jpeg),
-        ("a.jpeg", b"\xff\xd8\xff", F::Jpeg),
-        ("a.webp", b"RIFF1234WEBP", F::Webp),
+fn images_are_unsupported() {
+    for (name, data) in [
+        ("a.PNG", b"\x89PNG\r\n\x1a\n".as_slice()),
+        ("a.jpg", b"\xff\xd8\xff"),
+        ("a.jpeg", b"\xff\xd8\xff"),
+        ("a.webp", b"RIFF1234WEBP"),
     ] {
-        assert!(matches!(classify(data,name),Ok(Input::Image(f)) if f==format));
+        assert!(classify(data, name).is_err());
         assert!(classify(b"RIFF1234WAVE", name).is_err());
         assert!(classify(data, "a.txt").is_err());
-        assert_eq!(format.output().extension(), "md");
     }
 }

@@ -4,8 +4,8 @@ use super::{
     xml::{self, Node},
 };
 use crate::{
+    Entity,
     detector::Region,
-    llm::SpanExtractor,
     masking::{Counts, Segments},
 };
 use quick_xml::{
@@ -14,51 +14,36 @@ use quick_xml::{
 };
 use serde_json::Value;
 
-pub(crate) async fn mask(
+pub(crate) fn mask(
     format: F,
-    input: String,
-    max: usize,
+    input: &str,
     regions: &[Region],
-    model: &impl SpanExtractor,
-    progress: impl FnMut(usize, usize),
+    entities: &[Entity],
 ) -> Result<(String, Counts), String> {
-    let (input, segments) = tokio::task::spawn_blocking(move || {
-        let mut segments = Segments::default();
-        let mut remaining = super::limits::ExtractBudget::default().max_extracted_utf8_bytes;
-        // Bound the per-value vectors too, even for millions of empty cells.
-        let mut fields = 0;
-        transform(format, &input, |value| {
-            fields += 1;
-            remaining = remaining
-                .checked_sub(value.len())
-                .ok_or(FormatError::ArchiveLimitExceeded)?;
-            if fields > 1_000_000 {
-                return Err(FormatError::ArchiveLimitExceeded);
-            }
-            segments.push(value);
-            Ok(value.to_owned())
-        })?;
-        Ok::<_, FormatError>((input, segments))
-    })
-    .await
-    .map_err(|_| "Document parsing stopped")?
-    .map_err(|e| e.to_string())?;
-    let (values, counts) = segments
-        .mask_segments(max, regions, model, progress)
-        .await
-        .map_err(|e| e.to_string())?;
-    drop(segments);
-    let output = tokio::task::spawn_blocking(move || {
-        let mut values = values.into_iter();
-        let output = transform(format, &input, |_| values.next().ok_or(InvalidOutput))?;
-        if values.next().is_some() {
-            return Err(InvalidOutput);
+    let mut segments = Segments::default();
+    let mut remaining = super::limits::ExtractBudget::default().max_extracted_utf8_bytes;
+    // Bound the per-value vectors too, even for millions of empty cells.
+    let mut fields = 0;
+    transform(format, input, |value| {
+        fields += 1;
+        remaining = remaining
+            .checked_sub(value.len())
+            .ok_or(FormatError::ArchiveLimitExceeded)?;
+        if fields > 1_000_000 {
+            return Err(FormatError::ArchiveLimitExceeded);
         }
-        Ok(output)
+        segments.push(value);
+        Ok(value.to_owned())
     })
-    .await
-    .map_err(|_| "Document serialization stopped")?
     .map_err(|e| e.to_string())?;
+    let (values, counts) = segments.mask_segments(regions, entities)?;
+    drop(segments);
+    let mut values = values.into_iter();
+    let output = transform(format, input, |_| values.next().ok_or(InvalidOutput))
+        .map_err(|e| e.to_string())?;
+    if values.next().is_some() {
+        return Err(InvalidOutput.to_string());
+    }
     Ok((output, counts))
 }
 
@@ -208,30 +193,25 @@ fn delimited(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{Entity, ExtractError};
-    struct Model;
-    impl SpanExtractor for Model {
-        async fn extract(&self, text: &str) -> Result<Vec<Entity>, ExtractError> {
-            assert!(text.contains("홍길동"));
-            Ok(vec![Entity {
+    fn masked(format: F, s: &str) -> String {
+        mask(
+            format,
+            s,
+            &[],
+            &[Entity {
                 text: "홍길동".into(),
                 category: "PERSON".into(),
-            }])
-        }
+            }],
+        )
+        .unwrap()
+        .0
     }
-    async fn masked(format: F, s: &str) -> String {
-        let mut progress = (0, 0);
-        let (out, _) = mask(format, s.to_owned(), 1024, &[], &Model, |d, t| {
-            progress = (d, t)
-        })
-        .await
-        .unwrap();
-        assert_eq!(progress, (1, 1));
-        out
-    }
-    #[tokio::test]
-    async fn json_numbers_and_strings() {
-        let out=masked(F::Json,r#"{"name":"홍길동","list":[4111111111111111,42,true,"홍길동\""],"big":123456789012345678901234}"#).await;
+    #[test]
+    fn json_numbers_and_strings() {
+        let out = masked(
+            F::Json,
+            r#"{"name":"홍길동","list":[4111111111111111,42,true,"홍길동\""],"big":123456789012345678901234}"#,
+        );
         assert!(out.contains("123456789012345678901234"));
         let result: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(result["name"], "[PERSON_1]");
@@ -240,51 +220,34 @@ mod tests {
             serde_json::json!(["[CARD_1]", 42, true, "[PERSON_1]\""])
         );
     }
-    #[tokio::test]
-    async fn xml_fields() {
+    #[test]
+    fn xml_fields() {
         let out = masked(
             F::Xml,
             r#"<x a="홍길동 &amp; &quot;">홍길동 &lt; <![CDATA[a@example.org]]></x>"#,
-        )
-        .await;
+        );
         assert_eq!(
             out,
             r#"<x a="[PERSON_1] &amp; &quot;">[PERSON_1] &lt; [EMAIL_1]</x>"#
         );
-        assert!(
-            mask(
-                F::Xml,
-                "<!DOCTYPE x><x/>".into(),
-                100,
-                &[],
-                &Model,
-                |_, _| {}
-            )
-            .await
-            .is_err()
-        );
+        assert!(mask(F::Xml, "<!DOCTYPE x><x/>", &[], &[]).is_err());
     }
-    #[tokio::test]
-    async fn adjacent_xml_text() {
+    #[test]
+    fn adjacent_xml_text() {
         let out = masked(
             F::Xml,
             r#"<a:x xmlns:a="urn:example">홍<!--hidden-->길동 alice@<![CDATA[example.com]]></a:x>"#,
-        )
-        .await;
+        );
         assert_eq!(
             out,
             r#"<a:x xmlns:a="urn:example">[PERSON_1] [EMAIL_1]</a:x>"#
         );
-        assert!(
-            mask(F::Xml, "<a:x/>".into(), 100, &[], &Model, |_, _| {})
-                .await
-                .is_err()
-        );
+        assert!(mask(F::Xml, "<a:x/>", &[], &[]).is_err());
     }
 
-    #[tokio::test]
-    async fn csv_fields() {
-        let out = masked(F::Csv, "\"홍길동,\nA\",홍길동\r\n1,2").await;
+    #[test]
+    fn csv_fields() {
+        let out = masked(F::Csv, "\"홍길동,\nA\",홍길동\r\n1,2");
         assert_eq!(out, "\"[PERSON_1],\nA\",[PERSON_1]\r\n1,2");
     }
 }

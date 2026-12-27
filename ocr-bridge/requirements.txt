@@ -1,4 +1,0 @@
-paddleocr[doc-parser]>=3.8.0,<3.9.0
-pillow
-numpy
-pypdfium2

@@ -1,8 +1,16 @@
-use crate::{
-    detector::{self, Region, Span},
-    llm::{ExtractError, SpanExtractor},
-};
+use crate::detector::{self, Region, Span};
+use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
+
+const MAX_MATCHES: usize = 1_000_000;
+const CATEGORIES: &str = "PERSON|ORG|ADDRESS|ACCOUNT|DRIVER_LICENSE|PASSPORT|VEHICLE|RRN|PHONE|EMAIL|CARD|BRN|CRN|SSN|EIN|MY_NUMBER|JP_CORP_NO|CN_ID|IBAN|VAT|NINO|NHS|NRIC|MYKAD|SA_ID|UAE_ID|AADHAAR|IN_PAN|CA_SIN|AU_TFN|AU_ABN|BR_CPF|BR_CNPJ|MX_CURP|OTHER_PII";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entity {
+    pub text: String,
+    pub category: String,
+}
 
 pub type Counts = BTreeMap<String, usize>;
 
@@ -81,62 +89,49 @@ fn latin_alias(after: &str) -> Option<(&str, usize)> {
     Some((name, m.get(0)?.end()))
 }
 
-async fn matches<'a>(
+fn matches<'a>(
     text: &'a str,
     registry: &mut EntityRegistry<'a>,
-    ends: &[usize],
     regions: &[Region],
-    model: &impl SpanExtractor,
-    mut progress: impl FnMut(),
-) -> Result<Vec<Span>, ExtractError> {
-    // Scan across hard chunk boundaries, then merge model matches in document coordinates.
-    const MAX_MATCHES: usize = 1_000_000;
+    entities: &'a [Entity],
+) -> Result<Vec<Span>, &'static str> {
     let mut spans = detector::detect(text, regions);
     let mut known = BTreeMap::new();
-    let mut start = 0;
-    for &end in ends {
-        const CONTEXT: usize = 64;
-        let left = text[..start]
-            .char_indices()
-            .rev()
-            .nth(CONTEXT - 1)
-            .map_or(0, |(i, _)| i);
-        let right = text[end..]
-            .char_indices()
-            .nth(CONTEXT)
-            .map_or(text.len(), |(i, _)| end + i);
-        let chunk = &text[left..right];
-        let entities = model.extract(chunk).await?;
-
-        for entity in &entities {
-            let value = entity.text.trim();
-            let category = entity.kind()?;
-            if value.is_empty() {
-                return Err(ExtractError::Invalid);
-            }
-            let mut value = chunk.matches(value).next().ok_or(ExtractError::Invalid)?;
-            if category == "PERSON"
-                && let Some(i) = value.find(['(', '（'])
-                && i > 0
-                && let Some((_, len)) = latin_alias(&value[i..])
-                && i + len == value.len()
-            {
-                value = value[..i].trim_end_matches([' ', '\t']);
-            }
-            known.entry(value).or_insert(category);
+    for entity in entities {
+        let category = CATEGORIES
+            .split('|')
+            .find(|&c| c == entity.category)
+            .ok_or("Invalid span category")?;
+        let mut value = entity.text.trim();
+        if value.is_empty() {
+            return Err("Empty span text");
         }
-        progress();
-        start = end;
+        if category == "PERSON"
+            && let Some(i) = value.find(['(', '（'])
+            && i > 0
+            && let Some((alias, len)) = latin_alias(&value[i..])
+            && i + len == value.len()
+        {
+            value = value[..i].trim_end_matches([' ', '\t']);
+            registry.aliases.entry(alias).or_insert(value);
+            known.insert(alias, "PERSON");
+        }
+        known.entry(value).or_insert(category);
     }
-    if text.contains(['(', '（']) {
+    // Avoid expensive DFA construction for long, repetitive caller patterns.
+    let mut builder = aho_corasick::AhoCorasick::builder();
+    builder.kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA));
+    if !known.is_empty() && text.contains(['(', '（']) {
         let people = known
             .iter()
             .filter(|(_, kind)| **kind == "PERSON")
             .map(|(name, _)| name);
-        let matcher = aho_corasick::AhoCorasick::new(people).map_err(|_| ExtractError::Invalid)?;
+        let matcher = builder
+            .build(people)
+            .map_err(|_| "Cannot build span matcher")?;
         for (index, m) in matcher.find_overlapping_iter(text).enumerate() {
             if index >= MAX_MATCHES {
-                return Err(ExtractError::Invalid);
+                return Err("Too many span matches");
             }
             if let Some((alias, _)) = latin_alias(&text[m.end()..]) {
                 registry
@@ -149,12 +144,13 @@ async fn matches<'a>(
     }
     // A name may be recognized only once, even late in the document.
     if !known.is_empty() {
-        let matcher =
-            aho_corasick::AhoCorasick::new(known.keys()).map_err(|_| ExtractError::Invalid)?;
+        let matcher = builder
+            .build(known.keys())
+            .map_err(|_| "Cannot build span matcher")?;
         let categories: Vec<_> = known.into_values().collect();
         for m in matcher.find_overlapping_iter(text) {
             if spans.len() >= MAX_MATCHES {
-                return Err(ExtractError::Invalid);
+                return Err("Too many span matches");
             }
             spans.push(Span {
                 start: m.start(),
@@ -167,19 +163,17 @@ async fn matches<'a>(
     Ok(spans)
 }
 
-pub async fn mask(
+pub fn mask(
     text: &str,
-    ends: &[usize],
     regions: &[Region],
-    model: &impl SpanExtractor,
-    progress: impl FnMut(),
-) -> Result<(String, Counts), ExtractError> {
+    entities: &[Entity],
+) -> Result<(String, Counts), &'static str> {
     let mut registry = EntityRegistry::default();
-    let spans = matches(text, &mut registry, ends, regions, model, progress).await?;
+    let spans = matches(text, &mut registry, regions, entities)?;
     Ok((render_segment(text, spans, &mut registry), registry.counts))
 }
 
-// Keep offsets separately so embedded newlines and model matches spanning
+// Keep offsets separately so embedded newlines and matches spanning
 // multiple fields cannot corrupt the structure of the serialized document.
 #[derive(Default)]
 pub struct Segments {
@@ -192,34 +186,35 @@ impl Segments {
         self.ends.push(self.text.len());
         self.text.push('\n');
     }
-    pub async fn mask_segments(
+    pub fn mask_segments(
         &self,
-        max: usize,
         regions: &[Region],
-        model: &impl SpanExtractor,
-        mut progress: impl FnMut(usize, usize),
-    ) -> Result<(Vec<String>, Counts), ExtractError> {
-        let chunks = crate::text::chunk_ends(&self.text, max);
-        progress(0, chunks.len());
-        let mut done = 0;
+        entities: &[Entity],
+    ) -> Result<(Vec<String>, Counts), &'static str> {
         let mut registry = EntityRegistry::default();
-        let mut spans = matches(&self.text, &mut registry, &chunks, regions, model, || {
-            done += 1;
-            progress(done, chunks.len());
-        })
-        .await?;
+        let mut spans = matches(&self.text, &mut registry, regions, entities)?;
         spans.sort_unstable_by_key(|s| s.start);
         let mut output = Vec::with_capacity(self.ends.len());
         let mut start = 0;
-        let mut first = 0;
+        let mut pending = spans.into_iter().peekable();
+        let mut active = Vec::new();
+        let mut remaining = MAX_MATCHES;
         for &end in &self.ends {
-            while first < spans.len() && spans[first].end <= start {
-                first += 1
+            if start == end {
+                output.push(String::new());
+                start = end + 1;
+                continue;
             }
-            let local = spans[first..]
+            // A long match must not keep expired matches in subsequent fields.
+            while let Some(span) = pending.next_if(|s| s.start < end) {
+                active.push(span);
+            }
+            active.retain(|s| s.end > start);
+            remaining = remaining
+                .checked_sub(active.len())
+                .ok_or("Too many span matches")?;
+            let local = active
                 .iter()
-                .take_while(|s| s.start < end)
-                .filter(|s| s.end > start && end > start)
                 .map(|s| Span {
                     start: s.start.saturating_sub(start),
                     end: s.end.min(end) - start,
@@ -236,41 +231,31 @@ impl Segments {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{llm::Entity, text::chunk_ends};
 
     fn render(text: &str, spans: Vec<Span>) -> String {
         render_segment(text, spans, &mut EntityRegistry::default())
     }
 
-    struct Model;
-    impl SpanExtractor for Model {
-        async fn extract(&self, text: &str) -> Result<Vec<Entity>, ExtractError> {
-            if text.starts_with("**") {
-                return Ok(vec![]);
-            }
-            Ok([
-                "김민수 (Kim Min-su)",
-                "이지수 (Lee Jisu) (private)",
-                "박지민",
-                "홍길동",
-                "홍길",
-                "010-1234-5678",
-            ]
-            .into_iter()
-            .filter(|v| text.contains(v))
-            .map(|v| Entity {
-                text: format!(" {v} "),
-                category: "PERSON".into(),
-            })
-            .collect())
-        }
+    fn people() -> Vec<Entity> {
+        [
+            "김민수 (Kim Min-su)",
+            "이지수 (Lee Jisu) (private)",
+            "박지민",
+            "홍길동",
+            "홍길",
+            "010-1234-5678",
+        ]
+        .into_iter()
+        .map(|v| Entity {
+            text: format!(" {v} "),
+            category: "PERSON".into(),
+        })
+        .collect()
     }
-    #[tokio::test]
-    async fn bilingual_aliases() {
+    #[test]
+    fn bilingual_aliases() {
         let input = "Park Jimin 박지민 (Park Jimin) 박지민（Park Ji-min） Park Jimin";
-        let (out, counts) = mask(input, &chunk_ends(input, 12), &[], &Model, || {})
-            .await
-            .unwrap();
+        let (out, counts) = mask(input, &[], &people()).unwrap();
         assert_eq!(
             out,
             "[PERSON_1] [PERSON_1] ([PERSON_1]) [PERSON_1]（[PERSON_1]） [PERSON_1]"
@@ -278,20 +263,11 @@ mod tests {
         assert_eq!(counts["PERSON"], 6);
         let whole = "김민수 (Kim Min-su) Kim Min-su";
         assert_eq!(
-            mask(whole, &[whole.len()], &[], &Model, || {})
-                .await
-                .unwrap()
-                .0,
+            mask(whole, &[], &people()).unwrap().0,
             "[PERSON_1] ([PERSON_1]) [PERSON_1]"
         );
         let extended = "이지수 (Lee Jisu) (private)";
-        assert_eq!(
-            mask(extended, &[extended.len()], &[], &Model, || {})
-                .await
-                .unwrap()
-                .0,
-            "[PERSON_1]"
-        );
+        assert_eq!(mask(extended, &[], &people()).unwrap().0, "[PERSON_1]");
         for other in [
             "Sales Team",
             "HR Director",
@@ -306,23 +282,16 @@ mod tests {
         ] {
             let input = format!("박지민 ({other})");
             assert_eq!(
-                mask(&input, &[input.len()], &[], &Model, || {})
-                    .await
-                    .unwrap()
-                    .0,
+                mask(&input, &[], &people()).unwrap().0,
                 format!("[PERSON_1] ({other})")
             );
         }
     }
 
-    #[tokio::test]
-    async fn preserves_structure_and_resolves_overlaps() {
+    #[test]
+    fn preserves_structure_and_resolves_overlaps() {
         let input = "{\"name\":\"홍길동\"}\r\n홍길동,010-1234-5678\n**홍길동**\n";
-        let ends = chunk_ends(input, 18);
-        assert!(ends.len() >= 3);
-        let (out, counts) = mask(input, &ends, &[Region::Kr], &Model, || {})
-            .await
-            .unwrap();
+        let (out, counts) = mask(input, &[Region::Kr], &people()).unwrap();
         assert_eq!(
             out,
             "{\"name\":\"[PERSON_1]\"}\r\n[PERSON_1],[PHONE_1]\n**[PERSON_1]**\n"
@@ -351,18 +320,25 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn name_across_hard_boundary() {
-        let prefix = "가".repeat(99);
-        let suffix = "🙂".repeat(98);
-        let input = format!("{prefix}홍길동{suffix}");
-        let ends = chunk_ends(&input, 100);
-        assert_eq!(&input[..ends[0]], format!("{prefix}홍"));
-        let (out, counts) = mask(&input, &ends, &[Region::Kr], &Model, || {})
-            .await
-            .unwrap();
-        assert_eq!(out, format!("{prefix}[PERSON_1]{suffix}"));
-        assert_eq!(counts["PERSON"], 1);
+    #[test]
+    fn long_match_across_fields_with_shorter_matches() {
+        let mut segments = Segments::default();
+        for _ in 0..10_000 {
+            segments.push("Alice");
+        }
+        let entities = [
+            Entity {
+                text: segments.text.clone(),
+                category: "PERSON".into(),
+            },
+            Entity {
+                text: "Ali".into(),
+                category: "ORG".into(),
+            },
+        ];
+        let (values, counts) = segments.mask_segments(&[], &entities).unwrap();
+        assert_eq!(counts["PERSON"], 10_000);
+        assert!(values.iter().all(|v| v == "[PERSON_1]"));
     }
 
     #[test]
@@ -380,17 +356,6 @@ mod tests {
         assert_eq!(
             render(md, detector::detect(md, &[Region::Kr])),
             "**[EMAIL_1]** | `[EMAIL_1]`"
-        );
-    }
-    #[tokio::test]
-    async fn hard_split() {
-        let text = "가010-1234-5678나";
-        assert_eq!(
-            mask(text, &chunk_ends(text, 4), &[Region::Kr], &Model, || {})
-                .await
-                .unwrap()
-                .0,
-            "가[PHONE_1]나"
         );
     }
 }
